@@ -11,6 +11,7 @@ use std::process::Command;
 #[derive(Parser)]
 #[command(
     name = "micstudio",
+    version,
     about = "Minimal Native Rust Audio Studio & Voice Preset Manager"
 )]
 pub struct Cli {
