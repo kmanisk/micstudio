@@ -118,3 +118,31 @@ fn test_mic_monitor_spectrum() -> Result<()> {
     monitor.set_enabled(false);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the private synthetic PipeWire fixture"]
+fn test_monitor_reads_synthetic_source() -> Result<()> {
+    use micstudio::monitor::MicMonitor;
+    anyhow::ensure!(
+        std::env::var("PIPEWIRE_REMOTE").as_deref() == Ok("micstudio-test")
+            && std::env::var("MICSTUDIO_SYNTHETIC_TEST").as_deref() == Ok("1"),
+        "refusing to use a non-fixture audio server"
+    );
+    let mut monitor = MicMonitor::new(true);
+    let mut received = false;
+    for _ in 0..35 {
+        thread::sleep(Duration::from_millis(100));
+        let spec = monitor.get_spectrum();
+        if spec.rms_db > -75.0 && spec.peak_level > 0.001 {
+            received = true;
+            println!(
+                "Synthetic meter RMS {:.2} dBFS; peak {:.4}",
+                spec.rms_db, spec.peak_level
+            );
+            break;
+        }
+    }
+    monitor.set_enabled(false);
+    anyhow::ensure!(received, "meter never received synthetic audio");
+    Ok(())
+}

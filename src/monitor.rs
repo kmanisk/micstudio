@@ -37,6 +37,45 @@ pub fn analyze_clipping(samples: &[f32]) -> (bool, bool) {
     (hw_clip, digital_limit)
 }
 
+// Match the 20 Hz TUI update rate. Keep the most recent FFT window in a
+// fixed-size circular buffer rather than allocating/draining per audio block.
+pub const TELEMETRY_HZ: u64 = 20;
+const METER_HOP: usize = 48_000 / TELEMETRY_HZ as usize;
+
+struct MonitorWindow {
+    samples: [f32; FFT_SIZE],
+    next: usize,
+    elapsed: usize,
+}
+
+impl MonitorWindow {
+    fn new() -> Self {
+        Self {
+            samples: [0.0; FFT_SIZE],
+            next: 0,
+            elapsed: 0,
+        }
+    }
+
+    fn push(&mut self, sample: f32) -> bool {
+        self.samples[self.next] = sample;
+        self.next = (self.next + 1) % FFT_SIZE;
+        self.elapsed += 1;
+        if self.elapsed == METER_HOP {
+            self.elapsed = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn copy_window(&self, dst: &mut [f32; FFT_SIZE]) {
+        let tail = FFT_SIZE - self.next;
+        dst[..tail].copy_from_slice(&self.samples[self.next..]);
+        dst[tail..].copy_from_slice(&self.samples[..self.next]);
+    }
+}
+
 pub struct MicMonitor {
     running: Arc<AtomicBool>,
     telemetry: Arc<RwLock<AudioTelemetry>>,
@@ -102,6 +141,12 @@ impl MicMonitor {
             if let Some(w) = self.worker.take() {
                 let _ = w.join();
             }
+            if let Ok(mut telemetry) = self.telemetry.write() {
+                *telemetry = AudioTelemetry::default();
+            }
+            if let Ok(mut spectrum) = self.spectrum.write() {
+                *spectrum = LiveSpectrumData::default();
+            }
         }
     }
 
@@ -145,13 +190,26 @@ impl MicMonitor {
             *pw::keys::AUDIO_CHANNELS => "1",
             "audio.rate" => "48000",
             *pw::keys::NODE_AUTOCONNECT => "true",
+            // Never capture a different microphone if the DSP source is absent.
+            "node.dont-fallback" => "true",
+            // Ignore stale stream-move metadata and wait for the named source
+            // instead of having WirePlumber destroy the meter during a rescan.
+            "node.dont-move" => "true",
+            "node.linger" => "true",
         };
 
         let stream = pw::stream::StreamBox::new(&core, "micstudio-meter", capture_props)
             .context("Failed to create PipeWire meter stream")?;
 
-        let mut analyzer = SpectrumAnalyzer::new(48000.0, NUM_BANDS);
-        let mut sample_ring: Vec<f32> = Vec::with_capacity(FFT_SIZE * 2);
+        // Non-RT process and timer callbacks run serially on this same worker.
+        // One preallocated latest-window mailbox coalesces delayed UI work.
+        let mailbox = std::rc::Rc::new(std::cell::RefCell::new(
+            None::<([f32; FFT_SIZE], bool, bool)>,
+        ));
+        let capture_mailbox = mailbox.clone();
+        let analyzer = SpectrumAnalyzer::new(48000.0, NUM_BANDS);
+        let mut window = MonitorWindow::new();
+        let mut fft_input = [0.0; FFT_SIZE];
         let mut consecutive_clip = 0usize;
         let mut hw_clip_hold = 0usize;
         let mut digital_limit_hold = 0usize;
@@ -169,17 +227,14 @@ impl MicMonitor {
                     let chunk_offset = chunk.offset() as usize;
                     if let Some(slice) = datas[0].data() {
                         let stride = std::mem::size_of::<f32>();
-                        let valid_len = chunk_size.min(slice.len().saturating_sub(chunk_offset));
-                        let valid_slice = &slice[chunk_offset..chunk_offset + valid_len];
-                        let n_frames = valid_slice.len() / stride;
-
-                        for i in 0..n_frames {
-                            let start = i * stride;
-                            let end = start + stride;
-                            let bytes: [u8; 4] =
-                                valid_slice[start..end].try_into().unwrap_or([0; 4]);
-                            let s = f32::from_ne_bytes(bytes);
-                            sample_ring.push(s);
+                        let Some(remaining) = slice.get(chunk_offset..) else {
+                            return;
+                        };
+                        let valid_len = chunk_size.min(remaining.len());
+                        let valid_slice = &remaining[..valid_len];
+                        for bytes in valid_slice.chunks_exact(stride) {
+                            let s = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                            let publish = window.push(s);
 
                             // Detect true physical ADC flat-topped clipping (>= 3 consecutive samples saturated at rails)
                             if s >= 0.999 || s <= -0.999 {
@@ -203,34 +258,12 @@ impl MicMonitor {
                             } else if digital_limit_hold > 0 {
                                 digital_limit_hold -= 1;
                             }
-                        }
-
-                        while sample_ring.len() >= FFT_SIZE {
-                            let mut spec_data = analyzer.process(&sample_ring[..FFT_SIZE]);
-                            spec_data.hw_adc_clipped = hw_clip_hold > 0;
-                            spec_data.digital_limiting = digital_limit_hold > 0;
-
-                            if let Ok(mut sp) = spectrum.write() {
-                                *sp = spec_data.clone();
+                            if !publish {
+                                continue;
                             }
-                            if let Ok(mut t) = telemetry.write() {
-                                t.input_rms_db = spec_data.rms_db;
-                                t.output_rms_db = spec_data.rms_db;
-                                t.peak_level = spec_data.peak_level;
-                                t.hw_adc_clipped = spec_data.hw_adc_clipped;
-                                t.digital_limiting = spec_data.digital_limiting;
-                                t.vad_probability = if spec_data.rms_db > -35.0 {
-                                    0.95
-                                } else if spec_data.rms_db > -50.0 {
-                                    0.50
-                                } else {
-                                    0.0
-                                };
-                            }
-
-                            // Retain 50% overlap for smooth FFT windowing
-                            let step = FFT_SIZE / 2;
-                            sample_ring.drain(0..step);
+                            window.copy_window(&mut fft_input);
+                            *capture_mailbox.borrow_mut() =
+                                Some((fft_input, hw_clip_hold > 0, digital_limit_hold > 0));
                         }
                     }
                 }
@@ -260,38 +293,56 @@ impl MicMonitor {
         let pod =
             pw::spa::pod::Pod::from_bytes(&format_pod).context("Failed to parse format pod")?;
 
-        let (pw_sender, pw_receiver) = pw::channel::channel();
-        let _pw_listener = pw_receiver.attach(mainloop.loop_(), {
-            let mainloop = mainloop.clone();
-            move |_| mainloop.quit()
-        });
-
-        // Spawn watchdog thread to stop mainloop when running becomes false
-        let run_watch = running.clone();
-        thread::spawn(move || {
-            while run_watch.load(Ordering::Relaxed) {
-                thread::sleep(std::time::Duration::from_millis(50));
+        let worker_state = std::cell::RefCell::new(analyzer);
+        let loop_handle = mainloop.clone();
+        let run_timer = running.clone();
+        let timer = mainloop.loop_().add_timer(move |_| {
+            if !run_timer.load(Ordering::Relaxed) {
+                loop_handle.quit();
+                return;
             }
-            let _ = pw_sender.send(());
+            let Some((samples, clipped, limited)) = mailbox.borrow_mut().take() else {
+                return;
+            };
+            let mut analyzer = worker_state.borrow_mut();
+            let mut spec_data = analyzer.process(&samples);
+            spec_data.hw_adc_clipped = clipped;
+            spec_data.digital_limiting = limited;
+
+            if let Ok(mut t) = telemetry.write() {
+                t.input_rms_db = spec_data.rms_db;
+                t.output_rms_db = spec_data.rms_db;
+                t.peak_level = spec_data.peak_level;
+                t.hw_adc_clipped = spec_data.hw_adc_clipped;
+                t.digital_limiting = spec_data.digital_limiting;
+                t.vad_probability = if spec_data.rms_db > -35.0 {
+                    0.95
+                } else if spec_data.rms_db > -50.0 {
+                    0.50
+                } else {
+                    0.0
+                };
+            }
+
+            if let Ok(mut sp) = spectrum.write() {
+                *sp = spec_data;
+            }
         });
+        let period = std::time::Duration::from_millis(1000 / TELEMETRY_HZ);
+        timer
+            .update_timer(Some(period), Some(period))
+            .into_result()?;
 
         let mut params = [pod];
         stream.connect(
             pw::spa::utils::Direction::Input,
             None,
-            pw::stream::StreamFlags::AUTOCONNECT
-                | pw::stream::StreamFlags::MAP_BUFFERS
-                | pw::stream::StreamFlags::RT_PROCESS,
+            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
             &mut params,
         )?;
 
-        // Ensure explicit link to ghelper-audio even under heavy background audio load
-        thread::spawn(|| {
-            thread::sleep(std::time::Duration::from_millis(50));
-            crate::config::ensure_meter_linked();
-        });
-
         mainloop.run();
+        running.store(false, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -302,5 +353,26 @@ impl Drop for MicMonitor {
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_window_has_bounded_cadence_and_latest_samples() {
+        let mut window = MonitorWindow::new();
+        let mut output = [0.0; FFT_SIZE];
+        let mut frames = 0;
+        for i in 0..48_000 {
+            if window.push(i as f32) {
+                frames += 1;
+                window.copy_window(&mut output);
+                assert_eq!(output[FFT_SIZE - 1], i as f32);
+                assert_eq!(output[0], (i + 1 - FFT_SIZE) as f32);
+            }
+        }
+        assert_eq!(frames, TELEMETRY_HZ as usize);
     }
 }

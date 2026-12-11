@@ -1,8 +1,52 @@
 # MicStudio Architecture & Technical Reference
 
-This document details the audio routing architecture, PipeWire filter-chain integration, DSP algorithms, and operational invariants of **MicStudio**.
+## Runtime reliability
 
----
+The production audio backend is the PipeWire filter chain. CLI and TUI
+preset changes verify every requested scalar control against the actual
+capture node. A failed or partially applied update restores the previous
+live control values, including unsaved adjustments, when the node still
+exists. CLI default-source selection is included in this transaction;
+saved settings are updated only after successful live verification.
+If the graph disappears or rollback itself fails, the error reports it
+explicitly rather than claiming success.
+
+The live monitor uses a fixed-size latest-window mailbox and a 20 Hz
+non-real-time analysis timer on the same worker. FFT and telemetry
+publication are outside the PipeWire real-time process callback; V OFF
+stops the monitor and releases its stream.
+
+Sidetone uses one owned clock-adapted loopback. Requested buffering is
+40 ms for Bluetooth and 20 ms for other outputs, not measured acoustic
+latency. The speaker monitor has a reduced playback-only level; a
+separately configured WirePlumber AEC policy can provide echo cancellation.
+MicStudio does not install that workstation policy automatically.
+
+The experimental native DSP engine is separate from the production
+filter chain. Its bounded SPSC queue rejects overflow without overwriting
+unread data, zero-fills underflow and permits consumer-owned stale-backlog
+trimming. Sample counters are reported at shutdown. Its single non-RT
+PipeWire loop owns the pipeline and acknowledges a preset only after
+application; a timed-out pending request is cancelled, and a second
+engine cannot replace an active socket. Native capture requires the named
+input and cannot fall back to a different microphone. An abruptly
+terminated engine may leave a stale socket; the engine deliberately
+refuses to unlink an existing endpoint.
+
+Validation commands (isolated from the desktop audio graph):
+
+```sh
+bash scripts/test-isolated.sh
+cargo build --release --locked --offline
+python scripts/test-preset-failures.py target/release/micstudio
+python scripts/test-native-engine.py
+```
+
+The native integration test uses a private PipeWire server and synthetic
+audio. It validates actual IPC acknowledgements, duplicate-instance
+protection, nonzero virtual-source output and shutdown. This is not a
+qualification of physical-device latency or acoustic quality.
+
 
 ## 1. Core Architectural Contract: Single Persistent Virtual Node
 

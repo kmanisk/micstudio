@@ -37,6 +37,8 @@ pub fn send_command(req: &IpcRequest) -> Result<IpcResponse> {
     let stream = UnixStream::connect(&path)
         .with_context(|| format!("Engine socket not found at {}", path.display()))?;
 
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(2)))?;
     let mut writer = stream.try_clone()?;
     let data = serde_json::to_string(req)?;
     writer.write_all(data.as_bytes())?;

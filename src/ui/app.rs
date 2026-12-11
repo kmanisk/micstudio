@@ -15,12 +15,11 @@ pub enum LiveControl {
     OutputGain = 1,
     EffectMix = 2,
     Sidetone = 3,
-    Meter = 4,
-    Spectrograph = 5,
+    Spectrograph = 4,
 }
 
 impl LiveControl {
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 5;
 
     pub fn from_index(idx: usize) -> Self {
         match idx % Self::COUNT {
@@ -28,7 +27,6 @@ impl LiveControl {
             1 => Self::OutputGain,
             2 => Self::EffectMix,
             3 => Self::Sidetone,
-            4 => Self::Meter,
             _ => Self::Spectrograph,
         }
     }
@@ -61,11 +59,7 @@ pub struct AppState {
     pub quiet_boost_db: f32,
     pub effect_mix_pct: u32,
     pub sidetone_enabled: bool,
-    pub sidetone_guarded: bool,
-    pub force_speaker_sidetone: bool,
-    pub meter_enabled: bool,
     pub input_rms_db: f32,
-    pub spectrograph_enabled: bool,
     pub spectrograph_fullscreen: bool,
     pub spectrograph_mode: SpectrographMode,
     pub spectrum: LiveSpectrumData,
@@ -106,6 +100,10 @@ impl AppState {
             }
         }
 
+        let effect_mix_pct = presets
+            .get(initial_cursor)
+            .map(|p| ((1.0 - p.wet_dry_mix).clamp(0.0, 1.0) * 100.0).round() as u32)
+            .unwrap_or(100);
         Ok(Self {
             input_devices: Vec::new(),
             input_cursor: 0,
@@ -118,13 +116,9 @@ impl AppState {
             output_gain_db: cfg.output_gain_db,
             quiet_boost_enabled: cfg.quiet_voice_boost_enabled,
             quiet_boost_db: cfg.quiet_voice_boost_db,
-            effect_mix_pct: 100,
+            effect_mix_pct,
             sidetone_enabled: cfg.hear_voice,
-            sidetone_guarded: CleanMicSettings::is_sidetone_guarded(),
-            force_speaker_sidetone: cfg.force_speaker_sidetone,
-            meter_enabled: cfg.meter_enabled,
             input_rms_db: -96.0,
-            spectrograph_enabled: cfg.hear_voice,
             spectrograph_fullscreen: false,
             spectrograph_mode: SpectrographMode::RtaBars,
             spectrum: LiveSpectrumData::default(),
@@ -243,28 +237,51 @@ impl AppState {
         };
     }
 
+    fn apply_live_controls(&self) -> Result<()> {
+        let preset = self
+            .presets
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&self.active_preset_name))
+            .ok_or_else(|| anyhow::anyhow!("Active preset missing"))?;
+        let mut cfg = CleanMicSettings::load();
+        cfg.dpdfnet_attenuation_db = self.dpdfnet_attenuation;
+        cfg.output_gain_db = self.output_gain_db;
+        cfg.quiet_voice_boost_enabled = self.quiet_boost_enabled;
+        cfg.quiet_voice_boost_db = self.quiet_boost_db;
+        crate::config::apply_live_preset(preset, &cfg)
+    }
+
     pub fn adjust_selected_control(&mut self, direction: i32) -> Result<()> {
         match LiveControl::from_index(self.selected_control) {
             LiveControl::Dpdfnet => {
                 let delta = direction as f32 * 5.0;
                 let new_val = (self.dpdfnet_attenuation + delta).clamp(0.0, 100.0);
+                let previous = self.dpdfnet_attenuation;
                 self.dpdfnet_attenuation = new_val;
+                if let Err(err) = self.apply_live_controls() {
+                    self.dpdfnet_attenuation = previous;
+                    return Err(err);
+                }
                 self.unsaved_changes = true;
-                let mut cfg = CleanMicSettings::load();
-                cfg.dpdfnet_attenuation_db = new_val;
-                cfg.apply_dsp_params()?;
-                self.set_status(format!("DPDFNet Attenuation: {:.0} dB [LIVE - Press 'w' to save]", new_val));
+                self.set_status(format!(
+                    "DPDFNet Attenuation: {:.0} dB [LIVE - Press 'w' to save]",
+                    new_val
+                ));
             }
             LiveControl::OutputGain => {
                 let delta = direction as f32 * 0.5;
                 let new_val = (self.output_gain_db + delta).clamp(-24.0, 12.0);
+                let previous = self.output_gain_db;
                 self.output_gain_db = new_val;
+                if let Err(err) = self.apply_live_controls() {
+                    self.output_gain_db = previous;
+                    return Err(err);
+                }
                 self.unsaved_changes = true;
-                let mut cfg = CleanMicSettings::load();
-                cfg.output_gain_db = new_val;
-                cfg.apply_dsp_params()?;
-                let _ = crate::cli::apply_voice_silent(&self.active_preset_name);
-                self.set_status(format!("Output Gain: {:+.1} dB [LIVE - Press 'w' to save]", new_val));
+                self.set_status(format!(
+                    "Output Gain: {:+.1} dB [LIVE - Press 'w' to save]",
+                    new_val
+                ));
             }
             LiveControl::EffectMix => {
                 let is_clean = self
@@ -278,8 +295,8 @@ impl AppState {
                 } else {
                     let delta = direction * 5;
                     let new_val = (self.effect_mix_pct as i32 + delta).clamp(0, 100) as u32;
+                    let previous = self.effect_mix_pct;
                     self.effect_mix_pct = new_val;
-                    self.unsaved_changes = true;
                     let wet_dry = 1.0 - (new_val as f32 / 100.0);
                     if let Some(p) = self
                         .presets
@@ -287,16 +304,28 @@ impl AppState {
                         .find(|p| p.name.eq_ignore_ascii_case(&self.active_preset_name))
                     {
                         p.wet_dry_mix = wet_dry;
-                        let _ = crate::cli::apply_voice_silent(&p.name);
+                        // Apply the in-memory preset after releasing the mutable borrow.
                     }
-                    self.set_status(format!("Effect Mix: {}% Wet [LIVE - Press 'w' to save]", new_val));
+                    if let Err(err) = self.apply_live_controls() {
+                        self.effect_mix_pct = previous;
+                        if let Some(p) = self
+                            .presets
+                            .iter_mut()
+                            .find(|p| p.name.eq_ignore_ascii_case(&self.active_preset_name))
+                        {
+                            p.wet_dry_mix = 1.0 - previous as f32 / 100.0;
+                        }
+                        return Err(err);
+                    }
+                    self.unsaved_changes = true;
+                    self.set_status(format!(
+                        "FX Strength: {}% [LIVE - Press 'w' to save]",
+                        new_val
+                    ));
                 }
             }
             LiveControl::Sidetone => {
                 self.toggle_sidetone()?;
-            }
-            LiveControl::Meter => {
-                self.toggle_meter();
             }
             LiveControl::Spectrograph => {
                 self.toggle_spectrograph_mode();
@@ -305,23 +334,17 @@ impl AppState {
         Ok(())
     }
 
-    pub fn toggle_spectrograph(&mut self) {
-        self.spectrograph_enabled = !self.spectrograph_enabled;
-        self.set_status(format!(
-            "Live Spectrograph: {}",
-            if self.spectrograph_enabled {
-                "ON"
-            } else {
-                "OFF"
-            }
-        ));
+    // The explicit standalone graph view may collect telemetry without sidetone.
+    // In the normal TUI, V is the sole owner of meter and graph activation.
+    pub fn telemetry_active(&self) -> bool {
+        self.sidetone_enabled || self.spectrograph_fullscreen
     }
 
     pub fn toggle_spectrograph_fullscreen(&mut self) {
-        self.spectrograph_fullscreen = !self.spectrograph_fullscreen;
-        if self.spectrograph_fullscreen {
-            self.spectrograph_enabled = true;
-            self.meter_enabled = true;
+        if self.spectrograph_fullscreen || self.sidetone_enabled {
+            self.spectrograph_fullscreen = !self.spectrograph_fullscreen;
+        } else {
+            self.set_status("Enable Hear Voice (v) first".to_owned());
         }
     }
 
@@ -333,40 +356,22 @@ impl AppState {
     }
 
     pub fn toggle_sidetone(&mut self) -> Result<()> {
-        let is_speaker = CleanMicSettings::is_physically_speaker();
-        if !self.sidetone_enabled {
-            self.sidetone_enabled = true;
-            self.force_speaker_sidetone = false;
-        } else if is_speaker && !self.force_speaker_sidetone {
-            // Second toggle when on speakers: force speaker override!
-            self.force_speaker_sidetone = true;
-        } else {
-            self.sidetone_enabled = false;
-            self.force_speaker_sidetone = false;
-        }
-
+        let enabled = !self.sidetone_enabled;
+        CleanMicSettings::sync_hear_voice(enabled)?;
         let mut cfg = CleanMicSettings::load();
-        cfg.hear_voice = self.sidetone_enabled;
-        cfg.force_speaker_sidetone = self.force_speaker_sidetone;
+        cfg.hear_voice = enabled;
+        cfg.meter_enabled = false;
         cfg.save()?;
-        CleanMicSettings::sync_hear_voice(self.sidetone_enabled);
-        self.sidetone_guarded = CleanMicSettings::is_sidetone_guarded();
-        if self.sidetone_enabled {
-            self.spectrograph_enabled = true;
-            self.meter_enabled = true;
-        } else if !self.spectrograph_fullscreen {
-            self.spectrograph_enabled = false;
-        }
+        self.set_monitor_mode(enabled);
         Ok(())
     }
 
-    pub fn toggle_meter(&mut self) {
-        self.meter_enabled = !self.meter_enabled;
-        let mut cfg = CleanMicSettings::load();
-        cfg.meter_enabled = self.meter_enabled;
-        let _ = cfg.save();
-        if !self.meter_enabled {
-            self.input_rms_db = -96.0;
+    pub fn set_monitor_mode(&mut self, enabled: bool) {
+        self.sidetone_enabled = enabled;
+        self.input_rms_db = -96.0;
+        self.spectrum = LiveSpectrumData::default();
+        if !enabled {
+            self.spectrograph_fullscreen = false;
         }
     }
 
@@ -391,7 +396,12 @@ impl AppState {
         let atten = self.selected_preset().dpdfnet_attenuation_db;
         let wet_dry = self.selected_preset().wet_dry_mix;
         let mix_pct = ((1.0 - wet_dry).clamp(0.0, 1.0) * 100.0).round() as u32;
-        let _ = crate::cli::apply_voice_extended(&name, false, false)?;
+        let mut cfg = CleanMicSettings::load();
+        cfg.dpdfnet_attenuation_db = atten;
+        cfg.output_gain_db = self.output_gain_db;
+        cfg.quiet_voice_boost_enabled = self.quiet_boost_enabled;
+        cfg.quiet_voice_boost_db = self.quiet_boost_db;
+        crate::config::apply_live_preset(self.selected_preset(), &cfg)?;
         self.active_preset_name = name;
         self.dpdfnet_attenuation = atten;
         self.effect_mix_pct = mix_pct;
@@ -439,11 +449,14 @@ impl AppState {
 
     pub fn discard_and_restore_saved(&mut self) {
         let cfg = CleanMicSettings::load();
-        let _ = cfg.apply_dsp_params();
+        if let Err(err) = cfg.apply_dsp_params() {
+            self.set_status(format!("Could not restore live settings: {err:#}"));
+            return;
+        }
         let mgr = PresetManager::new().ok();
         if let Some(mgr) = mgr {
             let active_name = mgr.active_preset_name().to_string();
-            let _ = crate::cli::apply_voice_internal(&active_name, false);
+            // Saved settings were applied above; do not overwrite them with factory attenuation.
             self.active_preset_name = active_name;
         }
         self.output_gain_db = cfg.output_gain_db;
@@ -454,88 +467,69 @@ impl AppState {
 
     pub fn reset_selected_preset(&mut self) -> Result<()> {
         let name = self.selected_preset().name.clone();
-        if name.eq_ignore_ascii_case("Natural Clean") {
-            self.dpdfnet_attenuation = 45.0;
-            self.output_gain_db = 4.5;
-            self.quiet_boost_db = 4.0;
-            self.quiet_boost_enabled = true;
-            self.effect_mix_pct = 100;
-            let mut cfg = CleanMicSettings::load();
-            cfg.dpdfnet_attenuation_db = 45.0;
-            cfg.output_gain_db = 4.5;
-            cfg.quiet_voice_boost_enabled = true;
-            cfg.quiet_voice_boost_db = 4.0;
-            cfg.apply_dsp_params()?;
-            cfg.save()?;
-            let mut mgr = PresetManager::new()?;
-            let _ = mgr.reset_preset("Natural Clean");
-            self.presets = mgr.all_presets().to_vec();
-            if self.active_preset_name.eq_ignore_ascii_case("Natural Clean") {
-                let _ = crate::cli::apply_voice_internal("Natural Clean", false);
-            }
-            self.unsaved_changes = false;
-            self.set_status(
-                "Reset 'Natural Clean' to factory baseline (DPDFNet 45dB, Output Gain +4.5dB, Quiet Boost ON +4dB)."
-                    .to_string(),
-            );
+        let mut mgr = PresetManager::new()?;
+        if !mgr.stage_reset_preset(&name) {
+            self.set_status(format!("Cannot reset '{}': not a factory preset.", name));
             return Ok(());
         }
-        let mut mgr = PresetManager::new()?;
-        if mgr.reset_preset(&name)? {
-            self.presets = mgr.all_presets().to_vec();
-            if let Some(reset_p) = self
-                .presets
-                .iter()
-                .find(|p| p.name.eq_ignore_ascii_case(&name))
-                .cloned()
-            {
-                if self.active_preset_name.eq_ignore_ascii_case(&name) {
-                    self.dpdfnet_attenuation = reset_p.dpdfnet_attenuation_db;
-                    let wet_dry = reset_p.wet_dry_mix;
-                    self.effect_mix_pct =
-                        ((1.0 - wet_dry).clamp(0.0, 1.0) * 100.0).round() as u32;
-                    let _ = self.apply_selected();
-                }
-                self.unsaved_changes = false;
-                self.set_status(format!(
-                    "Reset '{}' to factory defaults (Boost: {:+.1}dB, DPDFNet: {:.0}dB)",
-                    name, reset_p.model_gain_db, reset_p.dpdfnet_attenuation_db
-                ));
+        let preset = mgr
+            .find_preset(&name)
+            .ok_or_else(|| anyhow::anyhow!("Reset preset missing"))?;
+        if self.active_preset_name.eq_ignore_ascii_case(&name) {
+            let mut cfg = CleanMicSettings::load();
+            cfg.dpdfnet_attenuation_db = preset.dpdfnet_attenuation_db;
+            cfg.output_gain_db = self.output_gain_db;
+            cfg.quiet_voice_boost_enabled = self.quiet_boost_enabled;
+            cfg.quiet_voice_boost_db = self.quiet_boost_db;
+            if name.eq_ignore_ascii_case("Natural Clean") {
+                cfg.output_gain_db = 4.5;
+                cfg.quiet_voice_boost_enabled = true;
+                cfg.quiet_voice_boost_db = 4.0;
             }
-        } else {
-            self.set_status(format!("Cannot reset '{}': not a factory preset.", name));
+            crate::config::apply_live_preset(&preset, &cfg)?;
+            cfg.save()?;
+            self.dpdfnet_attenuation = cfg.dpdfnet_attenuation_db;
+            self.output_gain_db = cfg.output_gain_db;
+            self.quiet_boost_enabled = cfg.quiet_voice_boost_enabled;
+            self.quiet_boost_db = cfg.quiet_voice_boost_db;
+            self.effect_mix_pct =
+                ((1.0 - preset.wet_dry_mix).clamp(0.0, 1.0) * 100.0).round() as u32;
         }
+        mgr.save()?;
+        self.presets = mgr.all_presets().to_vec();
+        self.set_status(format!("Reset '{}' to factory defaults.", name));
         Ok(())
     }
 
     pub fn reset_all_to_factory(&mut self) -> Result<()> {
-        let mut cfg = CleanMicSettings::default();
+        let mut cfg = CleanMicSettings::load();
         cfg.quiet_voice_boost_enabled = true;
         cfg.quiet_voice_boost_db = 4.0;
-        cfg.dpdfnet_attenuation_db = 45.0;
         cfg.output_gain_db = 4.5;
-        cfg.apply_dsp_params()?;
-        cfg.save()?;
-
         let mut mgr = PresetManager::new()?;
-        mgr.reset_all_presets()?;
+        mgr.stage_reset_all_presets();
+        let active = mgr
+            .find_preset(&self.active_preset_name)
+            .ok_or_else(|| anyhow::anyhow!("Active preset missing after reset"))?;
+        cfg.dpdfnet_attenuation_db = active.dpdfnet_attenuation_db;
+        crate::config::apply_live_preset(&active, &cfg)?;
+        mgr.set_active_preset(&active.name)?;
+        cfg.save()?;
         self.presets = mgr.all_presets().to_vec();
-
-        self.dpdfnet_attenuation = 45.0;
+        self.dpdfnet_attenuation = cfg.dpdfnet_attenuation_db;
         self.output_gain_db = 4.5;
         self.quiet_boost_db = 4.0;
         self.quiet_boost_enabled = true;
-        self.effect_mix_pct = 100;
+        self.effect_mix_pct = ((1.0 - active.wet_dry_mix).clamp(0.0, 1.0) * 100.0).round() as u32;
         self.unsaved_changes = false;
-
-        let _ = crate::cli::apply_voice_internal(&self.active_preset_name, false);
         self.set_status(
-            "Reset ALL 27 presets & clean mic to factory defaults (+4.5 dB baseline).".to_string(),
+            "Reset all presets & clean mic to factory defaults (+4.5 dB baseline).".to_string(),
         );
         Ok(())
     }
 
     pub fn save_current_tweaks(&mut self) -> Result<()> {
+        self.apply_live_controls()?;
         let active_name = self.active_preset_name.clone();
         let mut cfg = CleanMicSettings::load();
         cfg.dpdfnet_attenuation_db = self.dpdfnet_attenuation;

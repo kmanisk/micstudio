@@ -16,7 +16,7 @@ use crossterm::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io::stdout;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub fn run_tui() -> Result<()> {
     let state = AppState::new()?;
@@ -62,30 +62,33 @@ fn run_event_loop_with_state(
 ) -> Result<()> {
     // If sidetone was persisted as enabled, establish PipeWire monitor links immediately on launch
     if state.sidetone_enabled {
-        crate::config::CleanMicSettings::sync_hear_voice(true);
-        state.sidetone_guarded = crate::config::CleanMicSettings::is_sidetone_guarded();
+        if let Err(err) = crate::config::CleanMicSettings::sync_hear_voice(true) {
+            state.set_monitor_mode(false);
+            state.set_status(format!("Sidetone: {err:#}"));
+        }
     }
 
-    let should_monitor =
-        state.meter_enabled || state.spectrograph_enabled || state.spectrograph_fullscreen;
+    let should_monitor = state.telemetry_active();
     let mut monitor = MicMonitor::new(should_monitor);
-    let mut tick_counter: usize = 0;
+    let mut monitor_active = should_monitor;
+    let mut last_route_check = Instant::now();
 
     loop {
         // Redraw current screen state
         terminal.draw(|frame| render_ui(frame, &state))?;
 
-        // Periodically refresh output sink guard state (approx every 1s)
-        tick_counter = (tick_counter + 1) % 30;
-        if tick_counter == 0 {
-            state.sidetone_guarded = crate::config::CleanMicSettings::is_sidetone_guarded();
+        // Follow output changes only while monitoring is enabled.
+        if state.sidetone_enabled && last_route_check.elapsed() >= Duration::from_secs(2) {
+            last_route_check = Instant::now();
+            if let Err(err) = crate::config::CleanMicSettings::sync_hear_voice(true) {
+                state.set_status(format!("Sidetone: {err:#}"));
+            }
         }
 
-        // 30Hz when meter or spectrograph is on (smooth 33ms animation), 500ms slow tick when idle
-        let active_monitoring =
-            state.meter_enabled || state.spectrograph_enabled || state.spectrograph_fullscreen;
+        // Limit visual updates to the analyzer cadence; audio is independent.
+        let active_monitoring = state.telemetry_active();
         let timeout = if active_monitoring {
-            Duration::from_millis(33)
+            Duration::from_millis(1000 / crate::monitor::TELEMETRY_HZ)
         } else {
             Duration::from_millis(500)
         };
@@ -101,18 +104,24 @@ fn run_event_loop_with_state(
                     match key.code {
                         KeyCode::Esc | KeyCode::Char('q') => state.show_inputs = false,
                         KeyCode::Char('j') | KeyCode::Down => {
-                            state.input_cursor = (state.input_cursor + 1).min(state.input_devices.len());
+                            state.input_cursor =
+                                (state.input_cursor + 1).min(state.input_devices.len());
                         }
                         KeyCode::Char('k') | KeyCode::Up => {
                             state.input_cursor = state.input_cursor.saturating_sub(1);
                         }
                         KeyCode::Enter => {
-                            let name = if state.input_cursor == 0 { "" } else {
+                            let name = if state.input_cursor == 0 {
+                                ""
+                            } else {
                                 &state.input_devices[state.input_cursor - 1].name
                             };
                             let result = crate::input::select(name);
                             state.set_status(match result {
-                                Ok(()) => "Input selection saved; automatic fallback remains enabled.".into(),
+                                Ok(()) => {
+                                    "Input selection saved; automatic fallback remains enabled."
+                                        .into()
+                                }
                                 Err(error) => format!("Input selection failed: {error}"),
                             });
                             state.show_inputs = false;
@@ -137,24 +146,36 @@ fn run_event_loop_with_state(
                         KeyCode::Char('y') | KeyCode::Enter => {
                             match action {
                                 crate::ui::app::ConfirmAction::ResetSelected(_) => {
-                                    let _ = state.reset_selected_preset();
+                                    if let Err(err) = state.reset_selected_preset() {
+                                        state.set_status(format!("MicStudio: {err:#}"));
+                                    }
                                 }
                                 crate::ui::app::ConfirmAction::ResetAll => {
-                                    let _ = state.reset_all_to_factory();
+                                    if let Err(err) = state.reset_all_to_factory() {
+                                        state.set_status(format!("MicStudio: {err:#}"));
+                                    }
                                 }
                                 crate::ui::app::ConfirmAction::QuitUnsaved => {
-                                    let _ = state.save_current_tweaks();
+                                    if let Err(err) = state.save_current_tweaks() {
+                                        state.set_status(format!("MicStudio: {err:#}"));
+                                    }
                                     state.should_quit = true;
                                 }
                             }
                             state.confirm_action = None;
                         }
-                        KeyCode::Char('w') if matches!(action, crate::ui::app::ConfirmAction::QuitUnsaved) => {
-                            let _ = state.save_current_tweaks();
+                        KeyCode::Char('w')
+                            if matches!(action, crate::ui::app::ConfirmAction::QuitUnsaved) =>
+                        {
+                            if let Err(err) = state.save_current_tweaks() {
+                                state.set_status(format!("MicStudio: {err:#}"));
+                            }
                             state.confirm_action = None;
                             state.should_quit = true;
                         }
-                        KeyCode::Char('q') | KeyCode::Char('n') if matches!(action, crate::ui::app::ConfirmAction::QuitUnsaved) => {
+                        KeyCode::Char('q') | KeyCode::Char('n')
+                            if matches!(action, crate::ui::app::ConfirmAction::QuitUnsaved) =>
+                        {
                             state.discard_and_restore_saved();
                             state.confirm_action = None;
                             state.should_quit = true;
@@ -189,18 +210,19 @@ fn run_event_loop_with_state(
                 }
 
                 match (key.code, key.modifiers) {
-                    (KeyCode::Char('i'), _) => {
-                        match crate::input::devices() {
-                            Ok(devices) => {
-                                let selected = crate::input::selected().unwrap_or_default();
-                                state.input_cursor = devices.iter().position(|d| d.name == selected)
-                                    .map(|index| index + 1).unwrap_or(0);
-                                state.input_devices = devices;
-                                state.show_inputs = true;
-                            }
-                            Err(error) => state.set_status(format!("Input discovery failed: {error}")),
+                    (KeyCode::Char('i'), _) => match crate::input::devices() {
+                        Ok(devices) => {
+                            let selected = crate::input::selected().unwrap_or_default();
+                            state.input_cursor = devices
+                                .iter()
+                                .position(|d| d.name == selected)
+                                .map(|index| index + 1)
+                                .unwrap_or(0);
+                            state.input_devices = devices;
+                            state.show_inputs = true;
                         }
-                    }
+                        Err(error) => state.set_status(format!("Input discovery failed: {error}")),
+                    },
                     (KeyCode::Char('q'), _) => {
                         state.request_quit();
                     }
@@ -230,7 +252,9 @@ fn run_event_loop_with_state(
                         state.move_cursor_up();
                     }
                     (KeyCode::Enter, _) => {
-                        let _ = state.apply_selected();
+                        if let Err(err) = state.apply_selected() {
+                            state.set_status(format!("MicStudio: {err:#}"));
+                        }
                         monitor.restart();
                         if state.show_details_modal {
                             state.close_details_modal();
@@ -240,7 +264,9 @@ fn run_event_loop_with_state(
                         state.toggle_details_modal();
                     }
                     (KeyCode::Char('c'), _) => {
-                        let _ = state.revert_clean();
+                        if let Err(err) = state.revert_clean() {
+                            state.set_status(format!("MicStudio: {err:#}"));
+                        }
                         monitor.restart();
                     }
                     (KeyCode::Char('/'), _) => {
@@ -267,7 +293,9 @@ fn run_event_loop_with_state(
                         state.request_reset_selected();
                     }
                     (KeyCode::Char('w'), _) => {
-                        let _ = state.save_current_tweaks();
+                        if let Err(err) = state.save_current_tweaks() {
+                            state.set_status(format!("MicStudio: {err:#}"));
+                        }
                     }
                     (KeyCode::Char(c), _) if c.is_ascii_digit() && c != '0' => {
                         let num = (c as u8 - b'0') as usize;
@@ -280,53 +308,25 @@ fn run_event_loop_with_state(
                         state.cycle_control_prev();
                     }
                     (KeyCode::Char('h'), _) | (KeyCode::Left, _) => {
-                        let _ = state.adjust_selected_control(-1);
-                        monitor.set_enabled(
-                            state.meter_enabled
-                                || state.spectrograph_enabled
-                                || state.sidetone_enabled,
-                        );
+                        if let Err(err) = state.adjust_selected_control(-1) {
+                            state.set_status(format!("MicStudio: {err:#}"));
+                        }
                     }
                     (KeyCode::Char('l'), _) | (KeyCode::Right, _) => {
-                        let _ = state.adjust_selected_control(1);
-                        monitor.set_enabled(
-                            state.meter_enabled
-                                || state.spectrograph_enabled
-                                || state.sidetone_enabled,
-                        );
+                        if let Err(err) = state.adjust_selected_control(1) {
+                            state.set_status(format!("MicStudio: {err:#}"));
+                        }
                     }
                     (KeyCode::Char('m'), _) | (KeyCode::Char('M'), _) | (KeyCode::Char('s'), _) => {
                         state.toggle_spectrograph_fullscreen();
-                        monitor.set_enabled(
-                            state.meter_enabled
-                                || state.spectrograph_enabled
-                                || state.spectrograph_fullscreen
-                                || state.sidetone_enabled,
-                        );
-                        crate::config::ensure_meter_linked();
                     }
                     (KeyCode::Char('g'), _) | (KeyCode::Char('G'), _) => {
                         state.toggle_spectrograph_mode();
                     }
                     (KeyCode::Char('v'), _) => {
-                        let _ = state.toggle_sidetone();
-                        monitor.set_enabled(
-                            state.meter_enabled
-                                || state.spectrograph_enabled
-                                || state.spectrograph_fullscreen
-                                || state.sidetone_enabled,
-                        );
-                        crate::config::ensure_meter_linked();
-                    }
-                    (KeyCode::Char('t'), _) => {
-                        state.toggle_meter();
-                        monitor.set_enabled(
-                            state.meter_enabled
-                                || state.spectrograph_enabled
-                                || state.spectrograph_fullscreen
-                                || state.sidetone_enabled,
-                        );
-                        crate::config::ensure_meter_linked();
+                        if let Err(err) = state.toggle_sidetone() {
+                            state.set_status(format!("Sidetone: {err:#}"));
+                        }
                     }
                     (KeyCode::Char('?'), _) => {
                         state.toggle_help();
@@ -352,8 +352,12 @@ fn run_event_loop_with_state(
             break;
         }
 
+        if monitor_active != state.telemetry_active() {
+            monitor_active = state.telemetry_active();
+            monitor.set_enabled(monitor_active);
+        }
         // Update live spectrum and meter telemetry
-        if state.meter_enabled || state.spectrograph_enabled || state.spectrograph_fullscreen {
+        if state.telemetry_active() {
             let spec = monitor.get_spectrum();
             state.input_rms_db = spec.rms_db;
             state.spectrum = spec;
@@ -361,7 +365,5 @@ fn run_event_loop_with_state(
     }
 
     // Ensure any sidetone monitor links are severed upon quitting MicStudio
-    crate::config::CleanMicSettings::sync_hear_voice(false);
-
-    Ok(())
+    crate::config::CleanMicSettings::sync_hear_voice(false)
 }

@@ -3,7 +3,7 @@
 //! and exposes virtual source `ghelper-audio-fx` to applications.
 
 use crate::dsp::pipeline::{AudioTelemetry, DspPipeline};
-use crate::engine::ring_buffer::SpscRingBuffer;
+use crate::engine::ring_buffer;
 use crate::ipc::{IpcRequest, IpcResponse, socket_path};
 use crate::presets::Preset;
 use anyhow::{Context, Result};
@@ -16,7 +16,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread;
 
 pub const SAMPLE_RATE: u32 = 48000;
@@ -38,15 +38,15 @@ pub fn run_engine(initial_preset: Preset, stop_signal: Arc<AtomicBool>) -> Resul
         .context("Failed to connect to PipeWire core")?;
 
     // Ring buffer capacity: 8192 samples (~170 ms safety headroom)
-    let ring_buffer = Arc::new(SpscRingBuffer::new(8192));
+    let (mut ring_capture, mut ring_playback, queue_stats) = ring_buffer::channel(8192);
     for _ in 0..480 {
-        ring_buffer.push(0.0);
+        ring_capture.push(0.0);
     }
-    let ring_capture = ring_buffer.clone();
-    let ring_playback = ring_buffer.clone();
 
     // IPC channels
-    let (preset_tx, preset_rx): (Sender<Preset>, Receiver<Preset>) = bounded(16);
+    // State: 0 pending, 1 applying, 2 cancelled. A timed-out pending
+    // request must never change the audio later.
+    let (preset_tx, preset_rx) = bounded::<(Preset, Arc<AtomicU8>, Sender<()>)>(1);
     let (telemetry_tx, telemetry_rx): (Sender<AudioTelemetry>, Receiver<AudioTelemetry>) =
         bounded(16);
 
@@ -55,7 +55,6 @@ pub fn run_engine(initial_preset: Preset, stop_signal: Arc<AtomicBool>) -> Resul
 
     // Start IPC Socket Thread
     let sock_path = socket_path();
-    let _ = fs::remove_file(&sock_path);
     if let Some(parent) = sock_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -66,61 +65,18 @@ pub fn run_engine(initial_preset: Preset, stop_signal: Arc<AtomicBool>) -> Resul
         )
     })?;
 
+    struct SocketCleanup(std::path::PathBuf);
+    impl Drop for SocketCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _socket_cleanup = SocketCleanup(sock_path.clone());
     let stop_signal_ipc = stop_signal.clone();
     let (pw_sender, pw_receiver) = pipewire::channel::channel();
     let _pw_receiver_listener = pw_receiver.attach(mainloop.loop_(), {
         let mainloop = mainloop.clone();
         move |_| mainloop.quit()
-    });
-
-    thread::spawn(move || {
-        let mut last_telemetry = AudioTelemetry::default();
-        listener.set_nonblocking(false).ok();
-
-        for stream in listener.incoming() {
-            if stop_signal_ipc.load(Ordering::Relaxed) {
-                break;
-            }
-            let Ok(mut stream) = stream else { continue };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_ok() {
-                if let Ok(req) = serde_json::from_str::<IpcRequest>(&line) {
-                    let resp = match req {
-                        IpcRequest::ApplyPreset(p) => {
-                            if let Ok(mut lock) = active_name_ipc.write() {
-                                *lock = p.name.clone();
-                            }
-                            let _ = preset_tx.try_send(p);
-                            IpcResponse::Success
-                        }
-                        IpcRequest::GetStatus => {
-                            while let Ok(t) = telemetry_rx.try_recv() {
-                                last_telemetry = t;
-                            }
-                            let active_str = active_name_ipc
-                                .read()
-                                .map(|l| l.clone())
-                                .unwrap_or_else(|_| "Unknown".to_string());
-                            IpcResponse::Status {
-                                active_preset: active_str,
-                                telemetry: last_telemetry,
-                            }
-                        }
-                        IpcRequest::StopEngine => {
-                            stop_signal_ipc.store(true, Ordering::SeqCst);
-                            let _ = pw_sender.send(());
-                            IpcResponse::Success
-                        }
-                    };
-                    if let Ok(data) = serde_json::to_string(&resp) {
-                        let _ = stream.write_all(data.as_bytes());
-                        let _ = stream.write_all(b"\n");
-                        let _ = stream.flush();
-                    }
-                }
-            }
-        }
     });
 
     // 1. Setup Virtual Source Stream (`ghelper-audio`)
@@ -149,6 +105,9 @@ pub fn run_engine(initial_preset: Preset, stop_signal: Arc<AtomicBool>) -> Resul
             if let Some(mut buffer) = stream.dequeue_buffer() {
                 let req = buffer.requested() as usize;
                 let datas = buffer.datas_mut();
+                if datas.is_empty() {
+                    return;
+                }
                 let stride = std::mem::size_of::<f32>();
                 let mut written_bytes = 0;
                 if let Some(slice) = datas[0].data() {
@@ -160,11 +119,12 @@ pub fn run_engine(initial_preset: Preset, stop_signal: Arc<AtomicBool>) -> Resul
                     } else {
                         0
                     };
+                    ring_playback.trim_backlog(960 + n_frames, 480 + n_frames);
                     for i in 0..n_frames {
                         let val = ring_playback.pop().unwrap_or(0.0);
                         let start = i * stride;
                         let end = start + stride;
-                        slice[start..end].copy_from_slice(&val.to_ne_bytes());
+                        slice[start..end].copy_from_slice(&val.to_le_bytes());
                     }
                     written_bytes = n_frames * stride;
                 }
@@ -188,6 +148,7 @@ pub fn run_engine(initial_preset: Preset, stop_signal: Arc<AtomicBool>) -> Resul
         "audio.rate" => "48000",
         "target.object" => "alsa_input.pci-0000_00_1f.3.analog-stereo",
         "node.dont-reconnect" => "true",
+        "node.dont-fallback" => "true",
         "node.latency" => "480/48000",
         "node.autoconnect" => "true",
     };
@@ -199,24 +160,53 @@ pub fn run_engine(initial_preset: Preset, stop_signal: Arc<AtomicBool>) -> Resul
     let mut pipeline = DspPipeline::new(SAMPLE_RATE as f32);
     pipeline.apply_preset(&initial_preset);
 
+    // The control timer and audio callback share one non-RT loop owner.
+    // No preset reset, allocation or acknowledgement runs on a RT callback.
+    let pipeline = std::rc::Rc::new(std::cell::RefCell::new(pipeline));
+    let control_pipeline = pipeline.clone();
+    let stop_loop = mainloop.clone();
+    let stop_control = stop_signal.clone();
+    let control_timer = mainloop.loop_().add_timer(move |_| {
+        if stop_control.load(Ordering::Relaxed) {
+            stop_loop.quit();
+            return;
+        }
+        if let Ok((preset, state, ack)) = preset_rx.try_recv() {
+            if state
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            control_pipeline.borrow_mut().apply_preset(&preset);
+            if let Ok(mut active) = active_preset_name.write() {
+                *active = preset.name;
+                let _ = ack.try_send(());
+            }
+        }
+    });
+    let period = std::time::Duration::from_millis(20);
+    control_timer
+        .update_timer(Some(period), Some(period))
+        .into_result()?;
     let mut telemetry_counter = 0usize;
 
     let _capture_listener = capture_stream
         .add_local_listener::<()>()
         .process(move |stream, _| {
-            // Check for preset updates from IPC
-            while let Ok(new_preset) = preset_rx.try_recv() {
-                pipeline.apply_preset(&new_preset);
-            }
+            let mut pipeline = pipeline.borrow_mut();
 
             if let Some(mut buffer) = stream.dequeue_buffer() {
                 let datas = buffer.datas_mut();
+                if datas.is_empty() {
+                    return;
+                }
                 let stride = std::mem::size_of::<f32>();
                 let offset = datas[0].chunk().offset() as usize;
                 let size = datas[0].chunk().size() as usize;
                 if let Some(slice) = datas[0].data() {
                     if size > 0 {
-                        let valid_end = (offset + size).min(slice.len());
+                        let valid_end = offset.saturating_add(size).min(slice.len());
                         if valid_end > offset {
                             let valid_slice = &slice[offset..valid_end];
                             let n_frames = valid_slice.len() / stride;
@@ -225,7 +215,7 @@ pub fn run_engine(initial_preset: Preset, stop_signal: Arc<AtomicBool>) -> Resul
                                 let end = start + stride;
                                 let bytes: [u8; 4] =
                                     valid_slice[start..end].try_into().unwrap_or([0; 4]);
-                                let in_sample = f32::from_ne_bytes(bytes);
+                                let in_sample = f32::from_le_bytes(bytes);
 
                                 let out_sample = pipeline.process_sample(in_sample);
                                 ring_capture.push(out_sample);
@@ -273,7 +263,7 @@ pub fn run_engine(initial_preset: Preset, stop_signal: Arc<AtomicBool>) -> Resul
     source_stream.connect(
         libspa::utils::Direction::Output,
         None,
-        pw::stream::StreamFlags::MAP_BUFFERS | pw::stream::StreamFlags::RT_PROCESS,
+        pw::stream::StreamFlags::MAP_BUFFERS,
         &mut params_source,
     )?;
 
@@ -281,16 +271,105 @@ pub fn run_engine(initial_preset: Preset, stop_signal: Arc<AtomicBool>) -> Resul
     capture_stream.connect(
         libspa::utils::Direction::Input,
         None,
-        pw::stream::StreamFlags::AUTOCONNECT
-            | pw::stream::StreamFlags::MAP_BUFFERS
-            | pw::stream::StreamFlags::RT_PROCESS,
+        pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
         &mut params_capture,
     )?;
 
+    let ipc_worker = thread::spawn(move || {
+        let mut last_telemetry = AudioTelemetry::default();
+        for connection in listener.incoming() {
+            if stop_signal_ipc.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mut stream) = connection else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+            let Ok(reader_stream) = stream.try_clone() else {
+                continue;
+            };
+            let mut reader = BufReader::new(reader_stream);
+            let mut line = String::new();
+            if std::io::Read::take(&mut reader, 65_537)
+                .read_line(&mut line)
+                .is_ok()
+                && line.len() <= 65_536
+                && line.ends_with('\n')
+            {
+                if let Ok(req) = serde_json::from_str::<IpcRequest>(&line) {
+                    let resp = match req {
+                        IpcRequest::ApplyPreset(p) => {
+                            let (ack_tx, ack_rx) = bounded(1);
+                            let state = Arc::new(AtomicU8::new(0));
+                            match preset_tx.try_send((p, state.clone(), ack_tx)) {
+                                Ok(()) => {
+                                    match ack_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                                        Ok(()) => IpcResponse::Success,
+                                        Err(_) => {
+                                            let msg = if state
+                                                .compare_exchange(
+                                                    0,
+                                                    2,
+                                                    Ordering::AcqRel,
+                                                    Ordering::Acquire,
+                                                )
+                                                .is_ok()
+                                            {
+                                                "Preset request cancelled before application"
+                                            } else {
+                                                "Preset acknowledgement unavailable; query engine status"
+                                            };
+                                            IpcResponse::Error(msg.into())
+                                        }
+                                    }
+                                }
+                                Err(_) => IpcResponse::Error(
+                                    "Native preset queue unavailable or busy".into(),
+                                ),
+                            }
+                        }
+                        IpcRequest::GetStatus => {
+                            while let Ok(t) = telemetry_rx.try_recv() {
+                                last_telemetry = t;
+                            }
+                            let active_str = active_name_ipc
+                                .read()
+                                .map(|l| l.clone())
+                                .unwrap_or_else(|_| "Unknown".to_string());
+                            IpcResponse::Status {
+                                active_preset: active_str,
+                                telemetry: last_telemetry,
+                            }
+                        }
+                        IpcRequest::StopEngine => {
+                            stop_signal_ipc.store(true, Ordering::SeqCst);
+                            let _ = pw_sender.send(());
+                            IpcResponse::Success
+                        }
+                    };
+                    if let Ok(data) = serde_json::to_string(&resp) {
+                        let _ = stream.write_all(data.as_bytes());
+                        let _ = stream.write_all(b"\n");
+                        let _ = stream.flush();
+                    }
+                }
+            }
+        }
+    });
+
     // Run PipeWire loop until stop signal
     mainloop.run();
+    stop_signal.store(true, Ordering::Release);
+    // Wake blocking accept so shutdown never leaves an IPC thread behind.
+    let _ = std::os::unix::net::UnixStream::connect(&sock_path);
+    let _ = ipc_worker.join();
 
-    // Cleanup socket on exit
-    let _ = fs::remove_file(&sock_path);
+    let counters = queue_stats.snapshot();
+    eprintln!(
+        "Native audio queue: {} overrun samples, {} underrun samples, {} discarded stale samples",
+        counters.overruns, counters.underruns, counters.discarded
+    );
+    // SocketCleanup removes only the socket bound by this invocation.
     Ok(())
 }

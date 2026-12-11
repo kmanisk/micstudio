@@ -169,11 +169,11 @@ impl SpectrumAnalyzer {
             // Peak hold ballistics
             if norm >= self.peak_holds[b] {
                 self.peak_holds[b] = norm;
-                self.peak_decay_timers[b] = 8; // hold for ~250ms at 30 fps
+                self.peak_decay_timers[b] = 5; // hold for ~250ms at 20 fps
             } else if self.peak_decay_timers[b] > 0 {
                 self.peak_decay_timers[b] -= 1;
             } else {
-                self.peak_holds[b] = (self.peak_holds[b] - 0.035).max(0.0);
+                self.peak_holds[b] = (self.peak_holds[b] - 0.0525).max(0.0);
             }
 
             cur_low = cur_high;

@@ -66,11 +66,31 @@ micstudio input <node.name>     # persist a physical input
 micstudio input auto            # automatic physical fallback
 ```
 
+With a separately configured compatible WirePlumber speaker policy, WebRTC AEC can load
+native WebRTC acoustic echo cancellation when the built-in speaker and
+microphone are selected and a recording client links to the public source.
+It references the physical post-Dolby speaker monitor and unloads when no
+recording client remains or the output/input route changes. Applications
+should continue using `ghelper-audio`, not the internal low-priority
+`micstudio-aec` stage. Inspect or temporarily bypass using
+`wpctl settings micstudio.aec.enabled` (append `false` to bypass or `true` to restore).
+This is optional workstation policy, not a bundled MicStudio feature or mandatory dependency.
+
 For a binary installed at `~/.local/bin/micstudio`, the optional
 `contrib/pipewire/51-micstudio-restore.conf` fragment runs `micstudio restore`
-once after PipeWire creates its graph, restoring saved DSP values after restart.
+once at PipeWire startup, waiting for both named graph nodes (up to 30 attempts)
+before restoring the saved attenuation, gain and active preset. Missing nodes
+and failed control commands are reported rather than treated as success.
 Install it in `~/.config/pipewire/pipewire.conf.d/`; no service or resident helper
 is added.
+
+The live backend is DPDFNet/DeepFilter LADSPA, not the standalone offline
+RNNoise engine. Use `micstudio noise status` to compare saved and live
+attenuation; `micstudio noise off` applies 0 dB and `micstudio noise on`
+restores 45 dB. The compatibility `noise blend <percent>` command scales
+the attenuation limit between 0 and 45 dB; it is not a wet/dry blend.
+The legacy independent RNNoise gate commands are not supported by the live graph.
+`micstudio doctor` also reports whether the published source is muted.
 
 User and model boosts are applied before the final LSP limiter. Its output gain
 stays at unity so positive boosts preserve the configured sample-peak ceiling.
@@ -80,16 +100,15 @@ preferences and apply presets, so the script uses a temporary home and prevents
 connections to the live audio servers. `tests/monitor_check.rs` contains separate
 hardware integration tests and requires a functioning PipeWire capture graph.
 
-MicStudio exposes 7 real-time audio parameters in the interactive TUI (cycle via `Tab` or `Shift+J`/`Shift+K`, adjust via `h`/`l` or `←`/`→`):
+MicStudio exposes 5 real-time audio controls in the interactive TUI (cycle via `Tab` or `Shift+J`/`Shift+K`, adjust via `h`/`l` or `←`/`→`):
 
 | Control | Description | Range / Default |
 | :--- | :--- | :--- |
-| **DPDFNet Denoise** | AI neural noise suppression attenuation floor | 0 – 48 dB (default: `45 dB`) |
+| **DPDFNet Denoise** | AI neural noise suppression attenuation floor | 0 – 100 dB (default: `45 dB`) |
 | **Quiet Voice Boost** | Transparent speech leveling for whispers and quiet callouts | 0 – 12 dB (default: `+4.0 dB`) |
 | **Output Gain** | Master studio makeup and pre-limiter volume trim | -12 to +12 dB (default: `0.0 dB`) |
-| **Effect Mix** | Dry/wet balance between clean broadcast speech and creative FX | 0% – 100% Wet |
-| **Hear Voice** | Zero-latency sidetone monitor loopback to active headphones | ON / OFF (default: `OFF`) |
-| **VU Meter** | Real-time input RMS and peak telemetry bar with clipping hold | ON / OFF (default: `ON`) |
+| **FX Strength** | Scales pitch mix, ring modulation, decimation, flanger, delay and creative EQ; not a parallel full-chain wet/dry bus | 0% – 100% |
+| **Hear Voice** | Adaptive single-path monitor to current output | ON / OFF (default: `OFF`) |
 | **Spectrograph** | Live audio frequency visualization (RTA Spectrum or Waterfall) | RTA Bars / Waterfall Heatmap |
 
 ---
@@ -167,8 +186,7 @@ micstudio
 | `g` / `G` | **Spectrograph mode** | Toggles side-pane spectrograph between RTA spectrum bars and Waterfall heatmap |
 | `Shift+J` / `Shift+K` / `Tab` | Cycle controls | Cycles focus across the 7 live audio controls |
 | `h` / `l` / `←` / `→` | Adjust control | Decreases or increases value for the currently selected control |
-| `v` | Hear Voice | Toggles zero-latency sidetone monitoring |
-| `t` | VU meter | Toggles input level meter and peak telemetry |
+| `v` | Hear Voice | Toggles adaptive sidetone monitoring |
 | `c` | Revert clean | Instantly reverts active microphone to **Natural Clean** |
 | `r` | Reset preset | Restores highlighted preset parameters to its factory defaults |
 | `R` (`Shift+R`) | **Reset all presets** | Restores all 27 presets & clean mic to the factory baseline |
@@ -205,7 +223,7 @@ micstudio voice off               # Disables creative FX, keeps clean broadcast
 micstudio boost 4                 # Set boost to +4 dB
 micstudio boost off               # Disable quiet speech leveling
 
-# Sidetone monitoring (headphones only; protected against speaker feedback)
+# Sidetone monitoring (automatic output selection)
 micstudio hear on
 micstudio hear off
 
@@ -360,3 +378,13 @@ Pull requests and issue reports are welcome on [GitHub](https://github.com/kmani
 ## License
 
 MIT License. See [LICENSE](LICENSE) for details.
+
+### Bluetooth monitoring
+
+Hear Voice is ON/OFF only and uses one tagged, clock-adapted native loopback: Bluetooth 40 ms, laptop speaker 20 ms with -9 dB monitor-only level and AEC, wired/other output 20 ms. The open TUI follows output changes while enabled. Acoustic feedback and Bluetooth delay cannot be guaranteed absent. This is monitor-only and does not add that buffer to application microphone capture. Natural Clean retains an 80 Hz high-pass at zero creative effect strength. Check physical input gain before raising digital gain; clipping before DSP cannot be repaired by the limiter.
+
+The normal TUI meter and live spectrum are visible and active only while Hear Voice (V) is ON. Switching V OFF clears readings and stops the telemetry stream; the explicit standalone spectrum command remains available.
+
+### Monitoring performance
+
+The 20 Hz visual telemetry is independent of the 48 kHz audio path. The native loopback requests 40 ms buffering on Bluetooth and 20 ms on speakers or wired outputs. These are buffering requests, not measured acoustic latency. The release profile uses optimization level 3, thin LTO, eight codegen units and stripped debug information.

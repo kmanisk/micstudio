@@ -712,14 +712,23 @@ fn test_20_hardware_adc_clipping_detection_vs_digital_limiting() {
     let normal_speech = vec![0.3f32; 1024];
     let (hw_clip, digital_limit) = analyze_clipping(&normal_speech);
     assert!(!hw_clip, "Normal speech must not trigger hardware ADC clip");
-    assert!(!digital_limit, "Normal speech must not trigger digital limiting");
+    assert!(
+        !digital_limit,
+        "Normal speech must not trigger digital limiting"
+    );
 
     // Case 2: Digital brickwall limited signal (0.85 amplitude / -1.4 dBFS)
     // Exceeds -2 dBFS digital limiter threshold (0.794) but is not rail-saturated
     let limited_signal = vec![0.85f32; 1024];
     let (hw_clip, digital_limit) = analyze_clipping(&limited_signal);
-    assert!(!hw_clip, "Digital limiting must NOT report false hardware ADC clip");
-    assert!(digital_limit, "Signal >= 0.794 must report digital limiting");
+    assert!(
+        !hw_clip,
+        "Digital limiting must NOT report false hardware ADC clip"
+    );
+    assert!(
+        digital_limit,
+        "Signal >= 0.794 must report digital limiting"
+    );
 
     // Case 3: Transient isolated peak (1 or 2 isolated 1.0 samples) -> not flat-topped saturation
     let mut transient_peaks = vec![0.5f32; 1024];
@@ -727,7 +736,10 @@ fn test_20_hardware_adc_clipping_detection_vs_digital_limiting() {
     transient_peaks[20] = -1.0;
     transient_peaks[21] = -1.0; // only 2 consecutive
     let (hw_clip, _) = analyze_clipping(&transient_peaks);
-    assert!(!hw_clip, "Isolated 1-2 sample peaks must not trigger hardware ADC saturation");
+    assert!(
+        !hw_clip,
+        "Isolated 1-2 sample peaks must not trigger hardware ADC saturation"
+    );
 
     // Case 4: True physical hardware ADC flat-topped clipping (>= 3 consecutive rail samples >= 0.999)
     let mut saturated = vec![0.5f32; 1024];
@@ -735,8 +747,14 @@ fn test_20_hardware_adc_clipping_detection_vs_digital_limiting() {
     saturated[51] = 1.0;
     saturated[52] = 1.0; // 3 consecutive flat-topped samples!
     let (hw_clip, digital_limit) = analyze_clipping(&saturated);
-    assert!(hw_clip, ">= 3 flat-topped rail samples must trigger input clipping warning");
-    assert!(!digital_limit, "Input clipping takes precedence over digital limiting");
+    assert!(
+        hw_clip,
+        ">= 3 flat-topped rail samples must trigger input clipping warning"
+    );
+    assert!(
+        !digital_limit,
+        "Input clipping takes precedence over digital limiting"
+    );
 }
 
 #[test]
@@ -806,4 +824,76 @@ fn test_boosts_preserve_final_limiter_headroom() {
     }
     let migrated: micstudio::config::CleanMicSettings = toml::from_str("").unwrap();
     assert_eq!(migrated.dpdfnet_attenuation_db, 45.0);
+}
+
+#[test]
+fn live_payload_respects_saved_attenuation_and_typed_pitch() {
+    let preset = Preset {
+        name: "Test FX".into(),
+        pitch_semitones: -15.5,
+        formant_preserving: true,
+        flanger_enabled: true,
+        ringmod_depth: 2.0,
+        delay_mix: 0.4,
+        wet_dry_mix: 0.5,
+        ..Preset::default()
+    };
+    let cfg = micstudio::config::CleanMicSettings {
+        dpdfnet_attenuation_db: 65.0,
+        ..Default::default()
+    };
+    let payload = preset.build_props_payload_with_clean(&cfg);
+    assert!(payload.contains("\"dpdfnet:Attenuation Limit (dB)\" 65.0"));
+    assert!(payload.contains("\"pitch_shifter:Octaves\" -1"));
+    assert!(payload.contains("\"pitch_shifter:Semitones\" -4"));
+    assert!(payload.contains("\"pitch_shifter:Cents\" 50.0"));
+    assert!(payload.contains("\"pitch_shifter:Formant Preserving\" true"));
+    assert!(payload.contains("\"pitch_shifter:Wet-Dry Mix\" 0.5"));
+    assert!(payload.contains("\"ringmod:Modulation depth (0=none, 1=AM, 2=RM)\" 1.00"));
+    assert!(payload.contains("\"flanger:Bypass\" false"));
+    assert!(payload.contains("\"flanger:Wet amount (G)\" 0.250"));
+    assert!(payload.contains("\"delay:Dry/wet mix\" 0.20"));
+}
+
+#[test]
+fn zero_fx_strength_preserves_suppression_and_limiter() {
+    let preset = Preset {
+        name: "Test FX".into(),
+        pitch_semitones: 8.0,
+        ringmod_depth: 2.0,
+        bitcrush_bits: 4,
+        downsample_rate: 8000,
+        flanger_enabled: true,
+        delay_mix: 0.7,
+        hpf_freq: 400.0,
+        lpf_freq: 3000.0,
+        eq_gain: 5.0,
+        wet_dry_mix: 1.0,
+        ..Preset::default()
+    };
+    let cfg = micstudio::config::CleanMicSettings::default();
+    let payload = preset.build_props_payload_with_clean(&cfg);
+    for expected in [
+        "\"dpdfnet:Attenuation Limit (dB)\" 45.0",
+        "\"pitch_shifter:Wet-Dry Mix\" 1.0",
+        "\"decimator:Bit depth\" 24.0",
+        "\"decimator:Sample rate (Hz)\" 48000.0",
+        "\"flanger:Bypass\" true",
+        "\"delay:Dry/wet mix\" 0.00",
+        "\"eq_hpf:Freq\" 20.0",
+        "\"eq_lpf:Freq\" 20000.0",
+        "\"limiter:Output gain (G)\" 1.0000",
+    ] {
+        assert!(payload.contains(expected), "missing {expected}");
+    }
+}
+
+#[test]
+fn natural_clean_keeps_rumble_filter_at_zero_fx() {
+    let mgr = micstudio::presets::PresetManager::new().unwrap();
+    let mut clean = mgr.find_preset("Natural Clean").unwrap();
+    clean.wet_dry_mix = 1.0;
+    let payload =
+        clean.build_props_payload_with_clean(&micstudio::config::CleanMicSettings::default());
+    assert!(payload.contains("\"eq_hpf:Freq\" 80.0"));
 }

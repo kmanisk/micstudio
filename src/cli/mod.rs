@@ -1,6 +1,6 @@
 //! CLI Subcommands implementation.
 
-use crate::config::CleanMicSettings;
+use crate::config::{CleanMicSettings, apply_live_preset, get_node_id};
 use crate::ipc::is_engine_running;
 use crate::presets::PresetManager;
 use crate::speaker::{SpeakerDsp, SpeakerVoicing};
@@ -213,7 +213,14 @@ pub fn handle_cli(cli: Cli) -> Result<()> {
                 crate::input::select(if name == "auto" { "" } else { &name })?;
             }
             let selected = crate::input::selected()?;
-            println!("Preferred input: {}", if selected.is_empty() { "auto" } else { &selected });
+            println!(
+                "Preferred input: {}",
+                if selected.is_empty() {
+                    "auto"
+                } else {
+                    &selected
+                }
+            );
             for device in crate::input::devices()? {
                 println!("{}\t{}", device.name, device.description);
             }
@@ -221,9 +228,34 @@ pub fn handle_cli(cli: Cli) -> Result<()> {
         }
         Some(Commands::Restore) => {
             let manager = PresetManager::new()?;
-            apply_voice_extended(manager.active_preset_name(), false, false)?;
-            Ok(())
+            let preset = manager
+                .find_preset(manager.active_preset_name())
+                .context("Saved active preset missing")?;
+            let cfg = CleanMicSettings::load();
+            // Both the server socket and filter nodes can be absent during startup.
+            // Retry transient connection and graph publication failures, including a node
+            // disappearing between discovery and the update.
+            let mut last_error = None;
+            for attempt in 0..30 {
+                let result = (|| -> Result<()> {
+                    get_node_id("ghelper-audio")?.context("MicStudio virtual source missing")?;
+                    apply_live_preset(&preset, &cfg)
+                })();
+                match result {
+                    Ok(()) => {
+                        CleanMicSettings::sync_hear_voice(cfg.hear_voice)?;
+                        return Ok(());
+                    }
+                    Err(err) => last_error = Some(err),
+                }
+                if attempt < 29 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+            Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No restore attempt completed")))
+                .context("MicStudio graph unavailable after startup retries")
         }
+
         Some(Commands::List) => list_presets(),
         Some(Commands::Clean) => set_clean(),
         Some(Commands::Reset { target }) => handle_reset_cli(target.as_deref()),
@@ -342,8 +374,12 @@ fn reload_presets_cli() -> Result<()> {
     let mut mgr = PresetManager::new()?;
     mgr.reload_from_disk()?;
     let active = mgr.active_preset_name().to_string();
-    let _ = apply_voice_silent(&active);
-    println!("Reloaded {} presets from disk. Active preset: '{}'", mgr.all_presets().len(), active);
+    apply_voice_silent(&active)?;
+    println!(
+        "Reloaded {} presets from disk. Active preset: '{}'",
+        mgr.all_presets().len(),
+        active
+    );
     Ok(())
 }
 
@@ -352,101 +388,57 @@ fn handle_noise(action: NoiseAction) -> Result<()> {
     match action {
         NoiseAction::Status => {
             println!(
-                "RNNoise Suppression : {}",
-                if cfg.rnnoise_enabled { "ON" } else { "BYPASS" }
+                "Saved DPDFNet attenuation: {:.1} dB",
+                cfg.dpdfnet_attenuation_db
             );
-            println!("Suppression Blend   : {:.0}%", cfg.denoise_blend);
+            let id =
+                get_node_id("capture.ghelper-audio")?.context("MicStudio capture node missing")?;
+            let out = Command::new("pw-cli")
+                .args(["enum-params", &id, "Props"])
+                .output()?;
+            if !out.status.success() {
+                anyhow::bail!("Cannot read live DSP parameters");
+            }
+            let props = String::from_utf8_lossy(&out.stdout);
+            let mut lines = props.lines();
+            while let Some(line) = lines.next() {
+                if line.contains("dpdfnet:Attenuation Limit (dB)") {
+                    println!(
+                        "Live DPDFNet attenuation: {}",
+                        lines.next().unwrap_or("unknown").trim()
+                    );
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("DPDFNet control missing from live graph");
         }
         NoiseAction::On => {
-            cfg.rnnoise_enabled = true;
-            cfg.apply_to_pipewire()?;
-            cfg.save()?;
-            println!(
-                "RNNoise suppression enabled (Blend: {:.0}%).",
-                cfg.denoise_blend
-            );
+            cfg.dpdfnet_attenuation_db = 45.0;
         }
         NoiseAction::Off => {
-            cfg.rnnoise_enabled = false;
-            cfg.apply_to_pipewire()?;
-            cfg.save()?;
-            println!("RNNoise suppression bypassed (Dry signal passthrough).");
+            cfg.dpdfnet_attenuation_db = 0.0;
         }
         NoiseAction::Blend { percentage } => {
             if !(0.0..=100.0).contains(&percentage) {
-                anyhow::bail!("Blend percentage must be between 0 and 100%");
+                anyhow::bail!("Suppression strength must be between 0 and 100%");
             }
-            cfg.denoise_blend = percentage;
-            cfg.apply_to_pipewire()?;
-            cfg.save()?;
-            println!("Suppression blend set to {:.0}%.", cfg.denoise_blend);
+            // Compatibility command: this is attenuation strength, not a dry/wet mixer.
+            cfg.dpdfnet_attenuation_db = 45.0 * percentage / 100.0;
         }
     }
+    cfg.apply_dsp_params()?;
+    cfg.save()?;
+    println!(
+        "DPDFNet attenuation set to {:.1} dB.",
+        cfg.dpdfnet_attenuation_db
+    );
     Ok(())
 }
 
-fn handle_gate(action: GateAction) -> Result<()> {
-    let mut cfg = CleanMicSettings::load();
-    match action {
-        GateAction::Status => {
-            println!(
-                "Noise Gate          : {}",
-                if cfg.gate_enabled { "ON" } else { "OFF" }
-            );
-            println!("Gate Aggressiveness : {:.0}%", cfg.gate_aggressiveness);
-            println!("Silence Attenuation : {:.0} dB", cfg.silence_attenuation);
-            println!("Gate Hangover       : {} ms", cfg.hangover_ms);
-        }
-        GateAction::On => {
-            cfg.gate_enabled = true;
-            cfg.apply_to_pipewire()?;
-            cfg.save()?;
-            println!(
-                "Noise gate enabled (Aggressiveness: {:.0}%, Hangover: {} ms).",
-                cfg.gate_aggressiveness, cfg.hangover_ms
-            );
-        }
-        GateAction::Off => {
-            cfg.gate_enabled = false;
-            cfg.apply_to_pipewire()?;
-            cfg.save()?;
-            println!("Noise gate disabled.");
-        }
-        GateAction::Aggressiveness { percentage } => {
-            if !(0.0..=100.0).contains(&percentage) {
-                anyhow::bail!("Aggressiveness percentage must be between 0 and 100%");
-            }
-            cfg.gate_aggressiveness = percentage;
-            cfg.apply_to_pipewire()?;
-            cfg.save()?;
-            println!(
-                "Gate aggressiveness set to {:.0}%.",
-                cfg.gate_aggressiveness
-            );
-        }
-        GateAction::Attenuation { db } => {
-            if !(-60.0..=0.0).contains(&db) {
-                anyhow::bail!("Silence attenuation must be between -60 and 0 dB");
-            }
-            cfg.silence_attenuation = db;
-            cfg.apply_to_pipewire()?;
-            cfg.save()?;
-            println!(
-                "Silence attenuation set to {:.0} dB.",
-                cfg.silence_attenuation
-            );
-        }
-        GateAction::Hangover { ms } => {
-            if ms > 1000 {
-                anyhow::bail!("Hangover must be between 0 and 1000 ms");
-            }
-            cfg.hangover_ms = ms;
-            cfg.apply_to_pipewire()?;
-            cfg.save()?;
-            println!("Gate hangover set to {} ms.", cfg.hangover_ms);
-        }
-    }
-    Ok(())
+fn handle_gate(_action: GateAction) -> Result<()> {
+    anyhow::bail!(
+        "The live DPDFNet graph has no independent RNNoise gate; use micstudio noise to control suppression."
+    )
 }
 
 fn handle_gain(action: GainAction) -> Result<()> {
@@ -483,8 +475,8 @@ fn handle_gain(action: GainAction) -> Result<()> {
                     anyhow::bail!("Model volume boost must be between -12.0 and +12.0 dB");
                 }
                 p.model_gain_db = db;
+                apply_live_preset(&p, &cfg)?;
                 mgr.update_preset_parameters(&p)?;
-                let _ = crate::cli::apply_voice_silent(&p.name);
                 println!(
                     "Preset '{}' model volume boost set to {:+.1} dB.",
                     p.name, db
@@ -554,80 +546,20 @@ fn handle_boost(amount: Option<String>) -> Result<()> {
 fn handle_hear(state: Option<String>) -> Result<()> {
     let mut cfg = CleanMicSettings::load();
     let action = state.as_deref().unwrap_or("toggle").to_lowercase();
-    match action.as_str() {
-        "on" | "enable" | "true" | "1" => {
-            cfg.hear_voice = true;
-            cfg.force_speaker_sidetone = false;
-            cfg.apply_to_pipewire()?;
-            cfg.save()?;
-            if CleanMicSettings::is_sidetone_guarded() {
-                println!("Microphone Monitor (Hear My Voice): ENABLED (Muted: Laptop Speakers Guard).");
-                println!("Tip: Run 'micstudio hear force' to force playback through laptop speakers, or press 'p' to audition.");
-            } else {
-                println!("Microphone Monitor (Hear My Voice): ENABLED (sidetone active).");
-            }
-        }
-        "force" | "force-on" | "speaker" => {
-            cfg.hear_voice = true;
-            cfg.force_speaker_sidetone = true;
-            cfg.apply_to_pipewire()?;
-            cfg.save()?;
-            println!("Microphone Monitor (Hear My Voice): ENABLED (FORCED SPEAKERS OVERRIDE). Keep volume moderate to avoid feedback.");
-        }
-        "off" | "disable" | "false" | "0" => {
-            cfg.hear_voice = false;
-            cfg.force_speaker_sidetone = false;
-            cfg.apply_to_pipewire()?;
-            cfg.save()?;
-            println!("Microphone Monitor (Hear My Voice): DISABLED.");
-        }
+    let enabled = match action.as_str() {
+        "on" | "enable" | "true" | "1" => true,
+        "off" | "disable" | "false" | "0" => false,
+        "toggle" => !cfg.hear_voice,
         "status" => {
-            let status_str = if cfg.hear_voice {
-                if cfg.force_speaker_sidetone {
-                    "ENABLED (FORCED SPEAKERS OVERRIDE)"
-                } else if CleanMicSettings::is_sidetone_guarded() {
-                    "ENABLED (Muted: Laptop Speakers Guard)"
-                } else {
-                    "ENABLED"
-                }
-            } else {
-                "DISABLED"
-            };
-            println!("Microphone Monitor (Hear My Voice): {}", status_str);
+            println!("Hear Voice: {}", if cfg.hear_voice { "ON" } else { "OFF" });
+            return Ok(());
         }
-        "toggle" => {
-            let is_speaker = CleanMicSettings::is_physically_speaker();
-            if !cfg.hear_voice {
-                cfg.hear_voice = true;
-                cfg.force_speaker_sidetone = false;
-            } else if is_speaker && !cfg.force_speaker_sidetone {
-                cfg.force_speaker_sidetone = true;
-            } else {
-                cfg.hear_voice = false;
-                cfg.force_speaker_sidetone = false;
-            }
-            cfg.apply_to_pipewire()?;
-            cfg.save()?;
-            let status_str = if cfg.hear_voice {
-                if cfg.force_speaker_sidetone {
-                    "ENABLED (FORCED SPEAKERS OVERRIDE)"
-                } else if CleanMicSettings::is_sidetone_guarded() {
-                    "ENABLED (Muted: Laptop Speakers Guard)"
-                } else {
-                    "ENABLED"
-                }
-            } else {
-                "DISABLED"
-            };
-            println!("Microphone Monitor (Hear My Voice): {}.", status_str);
-        }
-        other => {
-            anyhow::bail!(
-                "Unknown state '{}'. Usage: micstudio hear [on|off|force|status|toggle]",
-                other
-            );
-        }
-    }
+        _ => anyhow::bail!("Usage: micstudio hear [on|off|status|toggle]"),
+    };
+    CleanMicSettings::sync_hear_voice(enabled)?;
+    cfg.hear_voice = enabled;
+    cfg.save()?;
+    println!("Hear Voice: {}", if enabled { "ON" } else { "OFF" });
     Ok(())
 }
 
@@ -700,18 +632,24 @@ pub fn reset_clean_baseline() -> Result<()> {
     cfg.quiet_voice_boost_db = 4.0;
     cfg.dpdfnet_attenuation_db = 45.0;
     cfg.output_gain_db = 4.5;
-    cfg.save()?;
-
     let mut mgr = PresetManager::new()?;
-    let _ = mgr.reset_preset("Natural Clean");
+    anyhow::ensure!(
+        mgr.stage_reset_preset("Natural Clean"),
+        "Natural Clean preset missing"
+    );
+    let preset = mgr
+        .find_preset("Natural Clean")
+        .context("Natural Clean preset missing")?;
+    crate::config::apply_live_preset_then(&preset, &cfg, select_virtual_source)?;
     mgr.set_active_preset("Natural Clean")?;
-
-    let _ = apply_voice_internal("Natural Clean", false)?;
+    cfg.save()?;
     println!("Reset 'Natural Clean' to exact known-good baseline:");
     println!("  Virtual Microphone Source : ghelper-audio (Priority 3000)");
     println!("  DPDFNet Neural Suppression: 45.0 dB");
     println!("  Quiet Voice Boost         : +4.0 dB [ON] (Threshold -18 dBFS, +7 dB makeup gain)");
-    println!("  Anti-Shout Protection     : Active (5ms attack, 120ms hold, 500ms release, -2 dBFS ceiling)");
+    println!(
+        "  Anti-Shout Protection     : Active (5ms attack, 120ms hold, 500ms release, -2 dBFS ceiling)"
+    );
     println!("  Output Gain               : +4.5 dB");
     println!("  Creative Voice FX         : Bypassed / Dry (100% natural speech)");
     Ok(())
@@ -728,28 +666,38 @@ pub fn handle_reset_cli(target: Option<&str>) -> Result<()> {
             cfg.quiet_voice_boost_db = 4.0;
             cfg.dpdfnet_attenuation_db = 45.0;
             cfg.output_gain_db = 4.5;
-            cfg.save()?;
-
             let mut mgr = PresetManager::new()?;
-            mgr.reset_all_presets()?;
-
+            mgr.stage_reset_all_presets();
             let active_name = mgr.active_preset_name().to_string();
-            let _ = apply_voice_internal(&active_name, false)?;
+            let active = mgr
+                .find_preset(&active_name)
+                .context("Active preset missing after reset")?;
+            cfg.dpdfnet_attenuation_db = active.dpdfnet_attenuation_db;
+            crate::config::apply_live_preset_then(&active, &cfg, select_virtual_source)?;
+            mgr.save()?;
+            cfg.save()?;
 
             println!("Reset ALL 27 presets & clean mic to factory defaults:");
             println!("  Virtual Microphone Source : ghelper-audio (Priority 3000)");
             println!("  All 27 factory presets restored to default DSP parameters");
-            println!("  Clean mic restored to DPDFNet 45dB, Quiet Voice Boost +4dB [ON], Output +4.5dB");
+            println!(
+                "  Clean mic restored to DPDFNet 45dB, Quiet Voice Boost +4dB [ON], Output +4.5dB"
+            );
             println!("  Active preset reloaded: {}", active_name);
             Ok(())
         }
         Some(name) => {
             let mut mgr = PresetManager::new()?;
-            if mgr.reset_preset(name)? {
+            if mgr.stage_reset_preset(name) {
                 let active_name = mgr.active_preset_name().to_string();
                 if active_name.eq_ignore_ascii_case(name) {
-                    let _ = apply_voice_internal(name, false)?;
+                    let preset = mgr.find_preset(name).context("Reset preset missing")?;
+                    let mut cfg = CleanMicSettings::load();
+                    cfg.dpdfnet_attenuation_db = preset.dpdfnet_attenuation_db;
+                    crate::config::apply_live_preset_then(&preset, &cfg, select_virtual_source)?;
+                    cfg.save()?;
                 }
+                mgr.save()?;
                 println!("✓ Reset preset '{}' to factory baseline parameters.", name);
                 Ok(())
             } else {
@@ -771,6 +719,20 @@ pub fn set_clean_silent() -> Result<String> {
     set_clean_internal(false)
 }
 
+fn select_virtual_source() -> Result<()> {
+    let id = get_node_id("ghelper-audio")?.context("MicStudio virtual source missing")?;
+    let output = Command::new("wpctl")
+        .args(["set-default", &id])
+        .output()
+        .context("Failed to invoke wpctl")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Cannot select MicStudio: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
 pub fn apply_voice_extended(preset_name: &str, verbose: bool, persist: bool) -> Result<String> {
     let mut mgr = PresetManager::new()?;
     let effective_name =
@@ -789,28 +751,17 @@ pub fn apply_voice_extended(preset_name: &str, verbose: bool, persist: bool) -> 
 
     let is_clean = preset.name.eq_ignore_ascii_case("Natural Clean");
 
-    // Atomically apply entire unified DSP parameter set (DPDFNet, FX, Clean EQ, Anti-Shout Compressor, Limiter) to capture.ghelper-audio
-    if let Some(clean_cap_id) = get_node_id("capture.ghelper-audio")? {
-        let props_payload = preset.build_props_payload();
-        let _ = Command::new("pw-cli")
-            .args(["s", &clean_cap_id, "Props", &props_payload])
-            .output();
-    }
-
-    // Ensure default source is ghelper-audio (unified published source)
-    if let Some(id) = get_node_id("ghelper-audio")? {
-        let _ = Command::new("wpctl").args(["set-default", &id]).output();
-    }
-
+    let mut cfg = CleanMicSettings::load();
+    cfg.dpdfnet_attenuation_db = preset.dpdfnet_attenuation_db;
+    get_node_id("ghelper-audio")?.context("MicStudio virtual source missing")?;
+    // Preview leaves the default source and saved preferences alone.
     if persist {
+        crate::config::apply_live_preset_then(&preset, &cfg, select_virtual_source)?;
         mgr.set_active_preset(&preset.name)?;
-        let mut cfg = CleanMicSettings::load();
-        cfg.dpdfnet_attenuation_db = preset.dpdfnet_attenuation_db;
-        let _ = cfg.save();
+        cfg.save()?;
+    } else {
+        apply_live_preset(&preset, &cfg)?;
     }
-
-    let cfg = CleanMicSettings::load();
-    CleanMicSettings::sync_hear_voice(cfg.hear_voice);
 
     let boost_info = if !is_clean && preset.model_gain_db.abs() > 0.01 {
         format!(", Boost: {:+.1} dB", preset.model_gain_db)
@@ -898,7 +849,7 @@ pub fn run_doctor() -> Result<()> {
     if let Some(id) = clean {
         println!("[✓ PASS] Node ID {} (Active, High Priority)", id);
     } else {
-        println!("[✗ FAIL] ghelper-audio node missing (Run 'systemctl --user start micstudio')");
+        println!("[✗ FAIL] ghelper-audio missing; inspect PipeWire filter-chain journal");
     }
 
     // 3. Default Source
@@ -906,6 +857,21 @@ pub fn run_doctor() -> Result<()> {
     let def = get_default_source()?;
     println!("{}", def);
 
+    print!(":: 4. DSP capture node: ");
+    if let Some(id) = get_node_id("capture.ghelper-audio")? {
+        println!("Node ID {}", id);
+    } else {
+        println!("[FAIL] Capture node missing");
+    }
+    let mute = Command::new("pactl")
+        .args(["get-source-mute", "ghelper-audio"])
+        .output()?;
+    if mute.status.success() {
+        println!(
+            ":: Virtual microphone {}",
+            String::from_utf8_lossy(&mute.stdout).trim()
+        );
+    }
     // 5. Engine Status
     print!(":: 5. Voice FX Engine IPC: ");
     if is_engine_running() {
@@ -928,32 +894,6 @@ pub fn run_doctor() -> Result<()> {
 
     println!("========================================================");
     Ok(())
-}
-
-fn get_node_id(node_name: &str) -> Result<Option<String>> {
-    let output = Command::new("pw-dump")
-        .arg("Node")
-        .output()
-        .context("Failed to run pw-dump")?;
-    let json: serde_json::Value =
-        serde_json::from_slice(&output.stdout).unwrap_or(serde_json::Value::Null);
-    if let Some(arr) = json.as_array() {
-        for item in arr {
-            if let Some(name) = item
-                .get("info")
-                .and_then(|i| i.get("props"))
-                .and_then(|p| p.get("node.name"))
-                .and_then(|n| n.as_str())
-            {
-                if name == node_name {
-                    if let Some(id) = item.get("id").and_then(|id| id.as_u64()) {
-                        return Ok(Some(id.to_string()));
-                    }
-                }
-            }
-        }
-    }
-    Ok(None)
 }
 
 fn get_default_source() -> Result<String> {
@@ -1095,7 +1035,9 @@ pub fn run_verify(preset_filter: Option<&str>, input_file: Option<&std::path::Pa
 
     // 3. Ensure PipeWire ghelper-audio filter-chain is active
     if get_node_id("ghelper-audio")?.is_none() {
-        anyhow::bail!("PipeWire filter-chain node 'ghelper-audio' is not active. Check ~/.config/pipewire/pipewire.conf.d/40-mic.conf");
+        anyhow::bail!(
+            "PipeWire filter-chain node 'ghelper-audio' is not active. Check ~/.config/pipewire/pipewire.conf.d/40-mic.conf"
+        );
     }
 
     // 4. Setup temporary PipeWire null-sink loopback

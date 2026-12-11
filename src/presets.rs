@@ -219,35 +219,38 @@ impl Preset {
     /// Generate the live pw-cli Props payload string to apply this preset to capture.ghelper-audio
     pub fn build_props_payload(&self) -> String {
         let clean_cfg = crate::config::CleanMicSettings::load();
+        let mut clean_cfg = clean_cfg;
+        clean_cfg.dpdfnet_attenuation_db = self.dpdfnet_attenuation_db;
         self.build_props_payload_with_clean(&clean_cfg)
     }
 
     /// Generate the live pw-cli Props payload with explicit CleanMicSettings
-    pub fn build_props_payload_with_clean(&self, clean_cfg: &crate::config::CleanMicSettings) -> String {
+    pub fn build_props_payload_with_clean(
+        &self,
+        clean_cfg: &crate::config::CleanMicSettings,
+    ) -> String {
+        // Rubber Band live LADSPA: 0 = wet, 1 = dry (verified using a 440 Hz tone).
+        // Scale the remaining cascade controls by effect strength; not a parallel wet/dry bus.
+        let strength = (1.0 - self.wet_dry_mix).clamp(0.0, 1.0);
         let pitch_mix = if self.pitch_semitones.abs() < 0.01 && !self.formant_preserving {
-            1.0 // dry
+            1.0
         } else {
-            0.0 // 100% wet
+            1.0 - strength
         };
-        let formant_val = if self.formant_preserving { 1.0 } else { 0.0 };
-        let flanger_bypass = if self.flanger_enabled { 0.0 } else { 1.0 };
-        let flanger_rate = if self.flanger_rate > 0.01 {
-            self.flanger_rate
-        } else {
-            0.5
-        };
-        let bitcrush_bits = if self.bitcrush_bits >= 1 && self.bitcrush_bits <= 24 {
-            self.bitcrush_bits as f32
-        } else {
-            24.0
-        };
-        let downsample = if self.downsample_rate >= 1000 && self.downsample_rate <= 48000 {
-            self.downsample_rate as f32
-        } else {
-            48000.0
-        };
+        let pitch = self.pitch_semitones.clamp(-24.0, 24.0);
+        let octaves = (pitch / 12.0).trunc() as i32;
+        let remaining = pitch - octaves as f32 * 12.0;
+        let semitones = remaining.round() as i32;
+        let cents = (remaining - semitones as f32) * 100.0;
+        let formant_val = self.formant_preserving && strength > 0.0;
+        let flanger_bypass = !self.flanger_enabled || strength <= 0.0;
+        let flanger_rate = self.flanger_rate.max(0.01);
+        let bits = self.bitcrush_bits.clamp(1, 24) as f32;
+        let bitcrush_bits = (24.0 - (24.0 - bits) * strength).round();
+        let rate = self.downsample_rate.clamp(1000, 48000) as f32;
+        let downsample = 48000.0 - (48000.0 - rate) * strength;
         let square_level = if self.ringmod_square > 0.01 { 1.0 } else { 0.0 };
-        let sine_level = if square_level > 0.5 { 0.0 } else { 1.0 };
+        let sine_level = 1.0 - square_level;
 
         let is_clean = self.name.eq_ignore_ascii_case("Natural Clean");
 
@@ -290,8 +293,10 @@ impl Preset {
         format!(
             "{{ params = [ \
                 \"dpdfnet:Attenuation Limit (dB)\" {:.1}, \
-                \"pitch_shifter:Semitones\" {:.1}, \
-                \"pitch_shifter:Formant Preserving\" {:.1}, \
+                \"pitch_shifter:Semitones\" {}, \
+                \"pitch_shifter:Octaves\" {}, \
+                \"pitch_shifter:Cents\" {:.1}, \
+                \"pitch_shifter:Formant Preserving\" {}, \
                 \"pitch_shifter:Wet-Dry Mix\" {:.1}, \
                 \"ringmod:Modulation depth (0=none, 1=AM, 2=RM)\" {:.2}, \
                 \"ringmod:Frequency (Hz)\" {:.1}, \
@@ -299,8 +304,9 @@ impl Preset {
                 \"ringmod:Square level\" {:.1}, \
                 \"decimator:Bit depth\" {:.1}, \
                 \"decimator:Sample rate (Hz)\" {:.1}, \
-                \"flanger:Bypass\" {:.1}, \
+                \"flanger:Bypass\" {}, \
                 \"flanger:Rate (Hz)\" {:.2}, \
+                \"flanger:Wet amount (G)\" {:.3}, \
                 \"delay:Dry/wet mix\" {:.2}, \
                 \"delay:First delay (s)\" {:.3}, \
                 \"delay:Feedback (%)\" {:.1}, \
@@ -308,6 +314,7 @@ impl Preset {
                 \"eq_lpf:Freq\" {:.1}, \
                 \"eq_peak:Freq\" {:.1}, \
                 \"eq_peak:Gain\" {:.1}, \
+                \"eq_peak:Q\" {:.3}, \
                 \"eq_80:Gain\" {:.1}, \
                 \"eq_400:Gain\" {:.1}, \
                 \"eq_3k5:Gain\" {:.1}, \
@@ -319,25 +326,34 @@ impl Preset {
                 \"compressor:Release time (ms)\" 500.0, \
                 \"limiter:Input gain (G)\" {:.4}, \"limiter:Output gain (G)\" 1.0000 \
             ] }}",
-            self.dpdfnet_attenuation_db,
-            self.pitch_semitones,
+            clean_cfg.dpdfnet_attenuation_db,
+            semitones,
+            octaves,
+            cents,
             formant_val,
             pitch_mix,
-            self.ringmod_depth,
-            self.ringmod_freq,
+            self.ringmod_depth * strength,
+            self.ringmod_freq.max(1.0),
             sine_level,
             square_level,
             bitcrush_bits,
             downsample,
             flanger_bypass,
             flanger_rate,
-            self.delay_mix,
+            if flanger_bypass { 0.0 } else { strength * 0.5 },
+            self.delay_mix * strength,
             self.delay_time,
             self.delay_feedback,
-            self.hpf_freq,
-            self.lpf_freq,
+            // Natural Clean must retain rumble filtering even with creative FX at zero.
+            if is_clean {
+                80.0
+            } else {
+                20.0 + (self.hpf_freq - 20.0) * strength
+            },
+            20000.0 + (self.lpf_freq - 20000.0) * strength,
             self.eq_freq,
-            self.eq_gain,
+            self.eq_gain * strength,
+            self.eq_q,
             eq_80_gain,
             eq_400_gain,
             eq_3k5_gain,
@@ -1004,12 +1020,20 @@ impl PresetManager {
 
     /// Reset a factory preset to its default parameters
     pub fn reset_preset(&mut self, name: &str) -> Result<bool> {
+        let changed = self.stage_reset_preset(name);
+        if changed {
+            self.save()?;
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn stage_reset_preset(&mut self, name: &str) -> bool {
         let factory_defs = PresetConfig::default_factory_presets();
         let Some(def) = factory_defs
             .into_iter()
             .find(|p| p.name.eq_ignore_ascii_case(name))
         else {
-            return Ok(false);
+            return false;
         };
         if let Some(target) = self
             .config
@@ -1020,14 +1044,18 @@ impl PresetManager {
             let verified = target.verified;
             *target = def;
             target.verified = verified;
-            self.save()?;
-            return Ok(true);
+            return true;
         }
-        Ok(false)
+        false
     }
 
     /// Reset ALL factory presets back to their default factory parameters
     pub fn reset_all_presets(&mut self) -> Result<()> {
+        self.stage_reset_all_presets();
+        self.save()
+    }
+
+    pub(crate) fn stage_reset_all_presets(&mut self) {
         let factory_defs = PresetConfig::default_factory_presets();
         let mut user_presets: Vec<Preset> = self
             .config
@@ -1039,7 +1067,6 @@ impl PresetManager {
         let mut new_presets = factory_defs;
         new_presets.append(&mut user_presets);
         self.config.presets = new_presets;
-        self.save()
     }
 
     /// Update a preset in-place (e.g. from live control tweaks)
@@ -1104,42 +1131,49 @@ impl PresetManager {
 
     fn load(&mut self) -> Result<()> {
         let path = self.config_path();
-        if path.exists() {
-            let data = fs::read_to_string(&path)
-                .with_context(|| format!("Failed to read {}", path.display()))?;
-            if let Ok(mut parsed) = toml::from_str::<PresetConfig>(&data) {
+        match fs::read_to_string(&path) {
+            Ok(data) => {
+                let mut parsed: PresetConfig = toml::from_str(&data).with_context(|| {
+                    format!("Invalid preset file {}; original preserved", path.display())
+                })?;
+                let mut changed = false;
                 let mut existing: HashSet<String> = parsed
                     .presets
                     .iter()
                     .map(|p| p.name.to_lowercase())
                     .collect();
                 for def in PresetConfig::default_factory_presets() {
-                    if !existing.contains(&def.name.to_lowercase()) {
-                        parsed.presets.push(def.clone());
-                        existing.insert(def.name.to_lowercase());
+                    if existing.insert(def.name.to_lowercase()) {
+                        parsed.presets.push(def);
+                        changed = true;
                     }
                 }
                 let verified_set = self.load_verified_set();
                 for p in &mut parsed.presets {
+                    if !p.verified && verified_set.contains(&p.name) {
+                        p.verified = true;
+                        changed = true;
+                    }
+                }
+                self.config = parsed;
+                // Read-only operations must not rewrite the whole preset file.
+                if changed {
+                    self.save()?;
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.config = PresetConfig::default();
+                let verified_set = self.load_verified_set();
+                for p in &mut self.config.presets {
                     if verified_set.contains(&p.name) {
                         p.verified = true;
                     }
                 }
-                self.config = parsed;
-                let _ = self.save();
-                return Ok(());
+                self.save()
             }
+            Err(err) => Err(err).with_context(|| format!("Failed to read {}", path.display())),
         }
-
-        self.config = PresetConfig::default();
-        let verified_set = self.load_verified_set();
-        for p in &mut self.config.presets {
-            if verified_set.contains(&p.name) {
-                p.verified = true;
-            }
-        }
-        self.save()?;
-        Ok(())
     }
 
     pub fn save(&self) -> Result<()> {

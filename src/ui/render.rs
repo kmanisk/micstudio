@@ -70,17 +70,44 @@ pub fn render_ui(frame: &mut Frame, state: &AppState) {
     render_bottom_bar(frame, chunks[2], state);
 
     if state.show_inputs {
-        let mut lines = vec![Line::from("Choose capture input: j/k, Enter save, Esc cancel")];
+        let mut lines = vec![Line::from(
+            "Choose capture input: j/k, Enter save, Esc cancel",
+        )];
         for (index, description) in std::iter::once("Automatic (available physical microphone)")
-            .chain(state.input_devices.iter().map(|device| device.description.as_str())).enumerate() {
+            .chain(
+                state
+                    .input_devices
+                    .iter()
+                    .map(|device| device.description.as_str()),
+            )
+            .enumerate()
+        {
             lines.push(Line::styled(
-                format!("{} {}", if index == state.input_cursor { ">" } else { " " }, description),
-                Style::default().fg(if index == state.input_cursor { Color::Cyan } else { Color::White }),
+                format!(
+                    "{} {}",
+                    if index == state.input_cursor {
+                        ">"
+                    } else {
+                        " "
+                    },
+                    description
+                ),
+                Style::default().fg(if index == state.input_cursor {
+                    Color::Cyan
+                } else {
+                    Color::White
+                }),
             ));
         }
         frame.render_widget(Clear, chunks[1]);
-        frame.render_widget(Paragraph::new(lines).block(Block::default().borders(Borders::ALL)
-            .title("Capture input (i)")), chunks[1]);
+        frame.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Capture input (i)"),
+            ),
+            chunks[1],
+        );
     }
 
     if state.show_help {
@@ -95,11 +122,8 @@ pub fn render_ui(frame: &mut Frame, state: &AppState) {
 }
 
 fn render_top_bar(frame: &mut Frame, area: Rect, state: &AppState) {
-    let meter_spans = if !state.meter_enabled {
-        vec![Span::styled(
-            "Meter: off",
-            Style::default().fg(Color::DarkGray),
-        )]
+    let meter_spans = if !state.sidetone_enabled {
+        Vec::new()
     } else {
         let norm = ((state.input_rms_db + 60.0) / 6.0).clamp(0.0, 10.0).round() as usize;
         let filled = "█".repeat(norm);
@@ -111,7 +135,6 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &AppState) {
             -96.0
         };
         let is_hw_clip = state.spectrum.hw_adc_clipped;
-        let is_digital_limiting = state.spectrum.digital_limiting || (!is_hw_clip && peak_db >= -2.0);
 
         let mut spans = vec![
             Span::styled("Meter: ", Style::default().fg(Color::White)),
@@ -140,31 +163,20 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &AppState) {
                 Style::default().fg(Color::DarkGray),
             ));
         }
-        if is_hw_clip {
-            spans.push(Span::styled(
-                " [Input clipping suspected — check microphone gain]",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            ));
-        } else if is_digital_limiting {
-            spans.push(Span::styled(
-                " [LIMITING]",
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-            ));
-        }
         spans
     };
 
-    let mut spans = vec![
-        Span::styled(
-            " MICSTUDIO ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" │ "),
-    ];
-    spans.extend(meter_spans);
+    let mut spans = vec![Span::styled(
+        " MICSTUDIO ",
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if state.sidetone_enabled {
+        spans.push(Span::raw(" │ "));
+        spans.extend(meter_spans);
+    }
 
     let line = Line::from(spans);
     let p = Paragraph::new(line);
@@ -326,7 +338,7 @@ fn render_right_pane(frame: &mut Frame, area: Rect, state: &AppState) {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(detail_height),   // Compact voice description
-                Constraint::Min(6), // Live Spectrograph module (expanded preview!)
+                Constraint::Min(6),                  // Live Spectrograph module (expanded preview!)
                 Constraint::Length(controls_height), // Live Controls (7 items)
             ])
             .split(area);
@@ -541,8 +553,8 @@ fn build_preset_spec_rows(
             ((1.0 - selected.wet_dry_mix).clamp(0.0, 1.0) * 100.0).round() as u32
         };
         rows.push(SpecRow {
-            key: "Effect Mix:",
-            val: format!("{}% Wet", mix_pct),
+            key: "FX Strength:",
+            val: format!("{}%", mix_pct),
             style: Style::default().fg(Color::Cyan),
         });
 
@@ -765,7 +777,10 @@ fn render_rta_bars(frame: &mut Frame, inner: Rect, state: &AppState) {
                 if start > 0 {
                     idle_spans.push(Span::raw(" ".repeat(start)));
                 }
-                idle_spans.push(Span::styled(idle_text, Style::default().fg(Color::DarkGray)));
+                idle_spans.push(Span::styled(
+                    idle_text,
+                    Style::default().fg(Color::DarkGray),
+                ));
                 let rem = w.saturating_sub(start + text_len);
                 if rem > 0 {
                     idle_spans.push(Span::raw(" ".repeat(rem)));
@@ -958,9 +973,7 @@ fn render_live_controls(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         " Live Controls (Shift+j/k, h/l) "
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(title);
+    let block = Block::default().borders(Borders::ALL).title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1016,7 +1029,7 @@ fn render_live_controls(frame: &mut Frame, area: Rect, state: &AppState) {
     spans_1.extend(render_gauge_bar(norm_gain, 10, is_sel_1));
     lines.push(Line::from(spans_1));
 
-    // 2: Effect Wet Mix (0..100%) OR Direct Passthrough on Natural Clean
+    // 2: FX Strength    (0..100%) OR Direct Passthrough on Natural Clean
     let is_sel_2 = state.selected_control == 2;
     let mark_2 = if is_sel_2 { "> " } else { "  " };
     let line_2_style = if is_sel_2 {
@@ -1034,7 +1047,7 @@ fn render_live_controls(frame: &mut Frame, area: Rect, state: &AppState) {
     if is_active_clean {
         lines.push(Line::from(vec![
             Span::styled(mark_2, line_2_style),
-            Span::styled("[3] Effect Wet Mix      : 0% [Direct Clean]", line_2_style),
+            Span::styled("[3] FX Strength         : 0% [Direct Clean]", line_2_style),
         ]));
     } else {
         let norm_mix = (state.effect_mix_pct as f32 / 10.0)
@@ -1044,7 +1057,7 @@ fn render_live_controls(frame: &mut Frame, area: Rect, state: &AppState) {
             Span::styled(mark_2, line_2_style),
             Span::styled(
                 format!(
-                    "[3] Effect Wet Mix      : {:>3}%     ",
+                    "[3] FX Strength         : {:>3}%     ",
                     state.effect_mix_pct
                 ),
                 line_2_style,
@@ -1058,28 +1071,12 @@ fn render_live_controls(frame: &mut Frame, area: Rect, state: &AppState) {
     let is_sel_3 = state.selected_control == 3;
     let mark_3 = if is_sel_3 { "> " } else { "  " };
     let sidetone_state = if state.sidetone_enabled {
-        if state.force_speaker_sidetone {
-            Span::styled(
-                "[ON] (FORCED SPEAKERS)",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )
-        } else if state.sidetone_guarded {
-            Span::styled(
-                "[ON] (Muted: Laptop Speakers Guard)",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )
-        } else {
-            Span::styled(
-                "[ON]",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            )
-        }
+        Span::styled(
+            "[ON]",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )
     } else {
         Span::styled("[OFF]", Style::default().fg(Color::DarkGray))
     };
@@ -1096,34 +1093,8 @@ fn render_live_controls(frame: &mut Frame, area: Rect, state: &AppState) {
         sidetone_state,
     ]));
 
-    // 4: VU Meter (On/Off)
-    let is_sel_4 = state.selected_control == 4;
-    let mark_4 = if is_sel_4 { "> " } else { "  " };
-    let meter_state = if state.meter_enabled {
-        Span::styled(
-            "[ON]",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled("[OFF]", Style::default().fg(Color::DarkGray))
-    };
-    let line_4_style = if is_sel_4 {
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::White)
-    };
-    lines.push(Line::from(vec![
-        Span::styled(mark_4, line_4_style),
-        Span::styled("[5] Level VU Meter      : ", line_4_style),
-        meter_state,
-    ]));
-
     // 5: Spectrograph Mode (RTA / Waterfall)
-    let is_sel_5 = state.selected_control == 5;
+    let is_sel_5 = state.selected_control == 4;
     let mark_5 = if is_sel_5 { "> " } else { "  " };
     let spec_mode_str = match state.spectrograph_mode {
         crate::ui::app::SpectrographMode::RtaBars => "[RTA SPECTRUM]",
@@ -1138,7 +1109,7 @@ fn render_live_controls(frame: &mut Frame, area: Rect, state: &AppState) {
     };
     lines.push(Line::from(vec![
         Span::styled(mark_5, line_5_style),
-        Span::styled("[6] Spectrograph Mode   : ", line_5_style),
+        Span::styled("[5] Spectrograph Mode   : ", line_5_style),
         Span::styled(
             spec_mode_str,
             if is_sel_5 {
@@ -1156,12 +1127,16 @@ fn render_live_controls(frame: &mut Frame, area: Rect, state: &AppState) {
             if inner.width >= 56 {
                 (
                     " [r] Reset model │ [Shift+R] Reset all │ [w] Save tweaks (Unsaved)",
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
                 )
             } else {
                 (
                     " [r] Reset │ [Shift+R] All │ [w] Save (Unsaved)",
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
                 )
             }
         } else {
@@ -1215,9 +1190,13 @@ fn render_bottom_bar(frame: &mut Frame, area: Rect, state: &AppState) {
         let sep = if area.width < 84 { "│ " } else { " │ " };
         let (save_k_style, save_label, save_a_style) = if state.unsaved_changes {
             (
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
                 ": save [unsaved]",
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
             )
         } else {
             (key_style, ": save", action_style)
@@ -1290,10 +1269,7 @@ fn render_help_dialog(frame: &mut Frame, area: Rect, state: &AppState) {
         ]),
         Line::from(vec![
             Span::styled("m / s / g      ", key_style),
-            Span::styled(
-                ": Dual-Graph (m/s) │ Toggle Mode (g)",
-                desc_style,
-            ),
+            Span::styled(": Dual-Graph (m/s) │ Toggle Mode (g)", desc_style),
         ]),
         Line::from(vec![
             Span::styled("Enter          ", key_style),
@@ -1323,7 +1299,10 @@ fn render_help_dialog(frame: &mut Frame, area: Rect, state: &AppState) {
         ]),
         Line::from(vec![
             Span::styled("F5 / Ctrl+R    ", key_style),
-            Span::styled(": Hot-reload presets.toml definitions from disk", desc_style),
+            Span::styled(
+                ": Hot-reload presets.toml definitions from disk",
+                desc_style,
+            ),
         ]),
         Line::from(vec![
             Span::styled("/              ", key_style),
@@ -1340,13 +1319,13 @@ fn render_help_dialog(frame: &mut Frame, area: Rect, state: &AppState) {
         Line::from(vec![
             Span::styled("Tab / S-Tab    ", key_style),
             Span::styled(
-                ": Cycle 6 controls (DPDFNet / Output Gain / Wet Mix / Hear Voice / VU / Spec)",
+                ": Cycle 6 controls (DPDFNet / Output Gain / FX Strength / Hear Voice / VU / Spec)",
                 desc_style,
             ),
         ]),
         Line::from(vec![
-            Span::styled("v / t          ", key_style),
-            Span::styled(": Toggle Hear Voice (monitor) / Toggle VU meter", desc_style),
+            Span::styled("v              ", key_style),
+            Span::styled(": Toggle Hear Voice + meter / spectrum", desc_style),
         ]),
         Line::from(vec![
             Span::styled("? / Esc        ", key_style),
@@ -1377,13 +1356,17 @@ fn render_gauge_bar<'a>(norm: usize, max: usize, is_selected: bool) -> Vec<Span<
     let filled = norm.min(max);
     let empty = max.saturating_sub(filled);
     let fill_style = if is_selected {
-        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Color::Cyan)
     };
     let empty_style = Style::default().fg(Color::DarkGray);
     let bracket_style = if is_selected {
-        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Color::White)
     };
@@ -1445,7 +1428,9 @@ pub fn render_confirm_dialog(
     let mut lines = Vec::new();
     lines.push(Line::from(vec![Span::styled(
         line1,
-        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
     )]));
     if !line2.is_empty() {
         lines.push(Line::from(vec![Span::styled(
